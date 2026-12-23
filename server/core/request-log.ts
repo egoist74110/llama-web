@@ -40,7 +40,7 @@ export interface RequestRecord {
   promptTokens: number | null
   completionTokens: number | null
   images: ImageSummary | null
-  videos?: { count: number, inlineBytes: number, unknown: number }
+  videos?: { count: number, inlineBytes: number, unknown: number, frames?: number }
   /** Allow-listed request parameters (reasoning, sampling, limits), plus `messages` / `tools` counts. */
   params: Record<string, string | number | boolean>
   /**

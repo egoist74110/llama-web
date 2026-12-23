@@ -4,7 +4,7 @@ import { afterEach, expect, test } from 'bun:test'
 import sharp from 'sharp'
 import { defaultSettings, type ModelConfig, type ModelsDoc, type Settings } from '../../server/core/config'
 import { authenticate, createKey, defaultSecrets } from '../../server/core/keys'
-import { createProxy } from '../../server/core/proxy'
+import { createProxy, type ProxyDeps } from '../../server/core/proxy'
 import { handlePublic } from '../../server/core/public-entry'
 import type { RequestRecord } from '../../server/core/request-log'
 import { createUpstream, defaultUpstreams, updateUpstream, type ImageCompressMode, type UpstreamsDoc } from '../../server/core/upstreams'
@@ -41,7 +41,7 @@ function fakeUpstream(opts: { hang?: boolean, status?: number } = {}) {
   return { seen, url: `http://127.0.0.1:${srv.port}/v1`, port: srv.port }
 }
 
-function setup(opts: { upstreamUrl: string, mode?: ImageCompressMode, settings?: Settings, key?: string, models?: ModelsDoc, exclusive?: boolean, fetchImpl?: typeof fetch }) {
+function setup(opts: { sampleVideo?: ProxyDeps['sampleVideo'], upstreamUrl: string, mode?: ImageCompressMode, settings?: Settings, key?: string, models?: ModelsDoc, exclusive?: boolean, fetchImpl?: typeof fetch }) {
   const doc: UpstreamsDoc = defaultUpstreams()
   createUpstream(doc, { name: 'Strata', baseUrl: opts.upstreamUrl, imageCompress: opts.mode ?? 'inherit', manualModels: ['qwen-x'] }, { localNames: [], selfPorts: [] })
   const id = doc.upstreams[0]!.id
@@ -50,6 +50,7 @@ function setup(opts: { upstreamUrl: string, mode?: ImageCompressMode, settings?:
   const events: unknown[] = []
   let acquired = 0
   const proxy = createProxy({
+    sampleVideo: opts.sampleVideo,
     scheduler: {
       acquire: () => { acquired++; return Promise.reject(new Error('the scheduler must not be used for an external model')) },
       snapshot: () => ({ models: [], queue: [] }),
@@ -310,5 +311,23 @@ test('external video parts bypass image compression and URLs stay out of logs', 
   expect(up.seen[0]!.body.messages).toEqual(messages)
   expect(s.records[0]!.videos).toEqual({ count: 2, inlineBytes: 1, unknown: 1 })
   expect(JSON.stringify(s.records)).not.toContain('private.mp4')
+  expect(s.acquired()).toBe(0)
+})
+
+test('upstream video policy overrides global mode independently of image compression', async () => {
+  const up = fakeUpstream()
+  const settings = defaultSettings()
+  settings.preprocess.video.mode = 'frames'
+  const s = setup({ upstreamUrl: up.url, settings, mode: 'off', sampleVideo: async () => [{ seconds: 0, url: 'frame' }] })
+  const u = s.doc.upstreams[0]!
+  const messages = [{ role: 'user', content: [{ type: 'input_video', input_video: { data: 'QUJD' } }] }]
+  const send = () => s.post({ model: 'Strata-q', messages })
+  u.videoMode = 'native'
+  await (await send()).text()
+  expect(up.seen[0]!.body.messages).toEqual(messages)
+  u.videoMode = 'inherit'
+  await (await send()).text()
+  expect(up.seen[1]!.body.messages[0].content[1]).toEqual({ type: 'image_url', image_url: { url: 'frame' } })
+  expect(s.records[1]!.videos?.frames).toBe(1)
   expect(s.acquired()).toBe(0)
 })

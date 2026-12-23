@@ -146,6 +146,17 @@ describe('edits', () => {
     expect(u.id).toMatch(/^u-[0-9a-f]{8}$/)
   })
 
+  test('an upstream may override the video mode or return to following the global setting', () => {
+    const d = doc()
+    const u = d.upstreams[0]!
+    expect(u.videoMode).toBe('inherit')
+    for (const videoMode of ['frames', 'native', 'auto', 'inherit']) {
+      updateUpstream(d, u.id, { videoMode }, ctx)
+      expect(u.videoMode).toBe(videoMode)
+    }
+    expect(codeOf(() => updateUpstream(d, u.id, { videoMode: 'bad' }, ctx))).toBe('bad-video-mode')
+  })
+
   test('a changed address drops the tested model list, other edits keep it', () => {
     const d = doc()
     const id = d.upstreams[0]!.id

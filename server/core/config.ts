@@ -9,6 +9,9 @@ import { normalizeCustomMirror } from './mirrors'
 import { normalizeUsageKeepDays } from './usage'
 import { normalizeBinding, type KnowledgeBinding } from './kb/binding'
 import { DEFAULT_LOCALE, LOCALES, type LocaleCode } from '../../i18n/messages'
+import { DEFAULT_VIDEO, isVideoMode, isVideoQuality, type VideoPreprocess } from './video-quality'
+
+export type { VideoPreprocess } from './video-quality'
 
 /** Name of the built-in profile created when a model is enabled or imported. */
 export const DEFAULT_PROFILE = '默认'
@@ -104,7 +107,7 @@ export interface Settings {
   defaults: LaunchDefaults
   /** Launch defaults for a CPU build on Windows (decision 36); chosen by the runtime a launch ends up using. */
   defaultsCpu: LaunchDefaults
-  preprocess: { image: ImagePreprocess }
+  preprocess: { image: ImagePreprocess, video: VideoPreprocess }
   /** Gateway web search (decision 67): the global switch; local models follow it alone, upstreams also have their own. Keys are in secrets.json. */
   webSearch: {
     enabled: boolean
@@ -128,7 +131,7 @@ export interface Profile extends Pick<GpuChoice, 'devices' | 'splitMode' | 'tens
   /** File name inside data/templates/, or null for the model's built-in template. */
   chatTemplate?: string | null
   /** Per-profile preprocess overrides, e.g. `{ image: { maxEdge: 1280 } }`. */
-  preprocess?: { image?: Partial<ImagePreprocess> }
+  preprocess?: { image?: Partial<ImagePreprocess>, videoMode?: VideoPreprocess['mode'] }
   /** llama.cpp build: `cuda:b11146` / `cpu:b11146` / `metal:b11146` / `custom:<id>`; empty = follow the model, then the global version. */
   runtime?: string | null
   /**
@@ -280,7 +283,7 @@ export function defaultSettings(platform?: PlatformInfo): Settings {
       gpuLayers: platform?.acceleration === 'cpu' ? 0 : null, extraArgs: '--no-prefill-assistant',
     },
     defaultsCpu: { ...DEFAULT_CPU_DEFAULTS },
-    preprocess: { image: { enabled: true, maxEdge: 896, format: 'jpeg', quality: 90 } },
+    preprocess: { image: { enabled: true, maxEdge: 896, format: 'jpeg', quality: 90 }, video: { ...DEFAULT_VIDEO } },
     webSearch: { enabled: true, order: 'free-only', guide: '', guideRequired: true },
     logs: { keepRunsPerModel: 20, keepDays: 14, usageKeepDays: 30 },
     gpu: { sampleSec: 2 },
@@ -397,6 +400,15 @@ export function defaultModels(): ModelsDoc {
 
 const isObj = (v: unknown): v is Record<string, any> => !!v && typeof v === 'object' && !Array.isArray(v)
 
+/** Migrate the optional video subsection on read, including settings from image-only releases. */
+function normalizeVideoPreprocess(raw: unknown): VideoPreprocess {
+  if (!isObj(raw)) return { ...DEFAULT_VIDEO }
+  return {
+    mode: isVideoMode(raw.mode) ? raw.mode : DEFAULT_VIDEO.mode,
+    quality: isVideoQuality(raw.quality) ? raw.quality : DEFAULT_VIDEO.quality,
+  }
+}
+
 /** Fill missing sections/keys from defaults (one level deep). Throws on a wrong shape. */
 export function normalizeSettings(doc: Settings): Settings {
   if (!isObj(doc)) throw new Error('settings must be an object')
@@ -410,6 +422,7 @@ export function normalizeSettings(doc: Settings): Settings {
     }
   }
   out.preprocess.image = { ...def.preprocess.image, ...(isObj(doc.preprocess?.image) ? doc.preprocess.image : {}) }
+  out.preprocess.video = normalizeVideoPreprocess(doc.preprocess?.video)
   if (typeof out.webSearch.enabled !== 'boolean') out.webSearch.enabled = true
   if (!SEARCH_ORDERS.includes(out.webSearch.order)) out.webSearch.order = 'free-only'
   if (typeof out.webSearch.guide !== 'string' || out.webSearch.guide.length > MAX_GUIDE) out.webSearch.guide = ''
@@ -477,7 +490,10 @@ export function normalizeModels(doc: ModelsDoc): ModelsDoc {
     for (const p of Object.values(m.profiles)) if (isObj(p) && typeof p.runtime !== 'string') delete p.runtime
     // Same for the device: a valid choice or nothing.
     cleanStoredChoice(m)
-    for (const p of Object.values(m.profiles)) if (isObj(p)) cleanStoredChoice(p)
+    for (const p of Object.values(m.profiles)) if (isObj(p)) {
+      cleanStoredChoice(p)
+      if (isObj(p.preprocess) && !isVideoMode(p.preprocess.videoMode)) delete p.preprocess.videoMode
+    }
     // Knowledge binding (decision 65 ⑨): optional, so no version bump; a malformed one is cleaned, a non-object dropped.
     if (m.knowledge !== undefined) { if (isObj(m.knowledge)) m.knowledge = normalizeBinding(m.knowledge); else delete m.knowledge }
     for (const p of Object.values(m.profiles)) if (isObj(p) && p.knowledge !== undefined) { if (isObj(p.knowledge)) p.knowledge = normalizeBinding(p.knowledge); else delete p.knowledge }

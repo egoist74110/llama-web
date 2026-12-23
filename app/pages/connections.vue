@@ -402,6 +402,12 @@ const example = (u: ConnectionView) => `${u.name}-${allModels(u)[0] ?? 'model-id
             </div>
           </div>
 
+          <VideoModeSelect
+            :model-value="u.videoMode ?? 'inherit'"
+            :disabled="!!busy[`edit:${u.id}`]"
+            @update:model-value="change(u, { videoMode: $event })"
+          />
+
           <div class="flex flex-wrap items-center justify-between gap-2">
             <p class="m-0 text-[13px]">
               <span class="font-medium">{{ p.key.label }}</span>

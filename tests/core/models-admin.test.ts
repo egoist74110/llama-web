@@ -3,7 +3,7 @@ import { join } from 'node:path'
 import type { ModelConfig, ModelsDoc } from '../../server/core/config'
 import { describeModels } from '../../server/core/live'
 import {
-  enabledIdOf, EnableError, missingFiles, planEnable, ProfileError, switchProfile,
+  saveProfile, sanitizeForm, enabledIdOf, EnableError, missingFiles, planEnable, ProfileError, switchProfile,
 } from '../../server/core/models-admin'
 import type { ScanEntry } from '../../server/core/scanner'
 import type { ModelDir } from '../../server/core/types'
@@ -121,4 +121,17 @@ describe('switchProfile', () => {
     expect(() => switchProfile(d, 'm1', 'toString')).toThrow(ProfileError)
     expect(d.models[0]!.activeProfile).toBe('默认')
   })
+})
+
+test('profile video mode is optional, validated and independent of image overrides', () => {
+  const d = doc(model())
+  const p = d.models[0]!.profiles.RP!
+  p.preprocess = { image: { maxEdge: 720 } }
+  const save = (videoMode?: unknown) => saveProfile(d, 'm1', 'RP', sanitizeForm({ overrides: {}, videoMode }), [])
+  save('frames')
+  save()
+  expect(p.preprocess.videoMode).toBe('frames')
+  expect(() => save('bad')).toThrow(ProfileError)
+  save('inherit')
+  expect(p.preprocess).toEqual({ image: { maxEdge: 720 } })
 })

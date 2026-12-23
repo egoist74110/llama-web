@@ -3,7 +3,7 @@
 // command preview built by the backend from the values currently on screen.
 import { t } from '../composables/useLocale'
 import type { LaunchDefaults, ParamKey, ParamOverrides } from '~~/server/core/args'
-import type { Profile } from '~~/server/core/config'
+import type { Profile, VideoPreprocess } from '~~/server/core/config'
 import type { LaunchPreview } from '~~/server/core/launch'
 import type { ParamField } from '~/composables/useParamFields'
 import { MTP_DEFAULT_N, mtpValid, readMtp, type MtpInput } from '~~/server/core/mtp'
@@ -13,7 +13,7 @@ import { saveNeedsConfirm, type CheckDoc } from '~/utils/memory-check'
 
 type Mode = 'inherit' | 'custom' | 'omit'
 interface Row { mode: Mode, value: string }
-type FormState = { rows: Record<ParamKey, Row>, extraArgs: string, chatTemplate: string, runtime: string, gpu: GpuForm, mtp: MtpInput, thinkingLimit: string | number }
+type FormState = { videoMode: VideoPreprocess['mode'] | 'inherit', rows: Record<ParamKey, Row>, extraArgs: string, chatTemplate: string, runtime: string, gpu: GpuForm, mtp: MtpInput, thinkingLimit: string | number }
 
 const props = defineProps<{
   modelId: string
@@ -50,7 +50,7 @@ function fromProfile(p: Profile): FormState {
       : v === null || v === '' ? { mode: 'omit', value: '' }
         : { mode: 'custom', value: String(v) }
   }
-  return { rows, extraArgs: p.extraArgs ?? '', chatTemplate: p.chatTemplate ?? '', runtime: p.runtime ?? '', gpu: gpuFormFrom(p), mtp: readMtp(p.extraArgs ?? '', props.draft), thinkingLimit: displayThinkingLimit(p.overrides.reasoningBudget) }
+  return { rows, videoMode: p.preprocess?.videoMode ?? 'inherit', extraArgs: p.extraArgs ?? '', chatTemplate: p.chatTemplate ?? '', runtime: p.runtime ?? '', gpu: gpuFormFrom(p), mtp: readMtp(p.extraArgs ?? '', props.draft), thinkingLimit: displayThinkingLimit(p.overrides.reasoningBudget) }
 }
 
 const state = reactive<FormState>(fromProfile(props.profile))
@@ -147,6 +147,7 @@ function toForm() {
   return {
     overrides: overrides as ParamOverrides,
     extraArgs: state.extraArgs,
+    videoMode: state.videoMode,
     chatTemplate: state.chatTemplate || null,
     runtime: state.runtime || null,
     ...(mtpDirty.value ? { mtp: mtpAnswer.value } : {}),
@@ -410,6 +411,8 @@ const globalExtra = computed(() => props.defaults.extraArgs?.trim())
         </component>
       </div>
     </template>
+
+    <VideoModeSelect v-if="files.mmproj" v-model="state.videoMode" :disabled="busy" />
 
     <div class="space-y-1.5">
       <h4 class="text-sm font-medium text-highlighted">

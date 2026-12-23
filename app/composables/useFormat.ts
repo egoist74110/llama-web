@@ -167,7 +167,8 @@ export function requestMediaText(r: Pick<RequestRecord, 'images' | 'videos'>): s
   const v = r.videos
   if (!v) return images
   const videos = fmt(t.logs.requests.videos, { count: v.count, size: v.unknown ? '–' : formatBytes(v.inlineBytes) })
-  return [images, videos].filter(Boolean).join(' · ')
+  const frames = v.frames ? fmt(t.logs.requests.frames, { count: v.frames }) : ''
+  return [images, videos, frames].filter(Boolean).join(' · ')
 }
 
 export function requestParamsText(p: RequestRecord['params']): string {

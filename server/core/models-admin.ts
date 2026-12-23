@@ -1,3 +1,4 @@
+import { isVideoMode, type VideoPreprocess } from './video-quality'
 // Model management rules behind the models page: enabling a scanned file, switching the
 // active profile, checking that configured files still exist. Pure module (no Nitro).
 import { existsSync, readdirSync } from 'node:fs'
@@ -276,6 +277,7 @@ export function sanitizeOverrides(raw: unknown): ParamOverrides {
 }
 
 export interface ProfileForm {
+  videoMode?: VideoPreprocess['mode'] | 'inherit'
   overrides: ParamOverrides
   extraArgs: string
   chatTemplate: string | null
@@ -316,6 +318,7 @@ export function sanitizeRuntimeRef(raw: unknown): string | null {
 export function sanitizeForm(raw: unknown): ProfileForm {
   if (!raw || typeof raw !== 'object') throw new ProfileError('bad-overrides')
   const r = raw as Record<string, unknown>
+  if (r.videoMode !== undefined && r.videoMode !== 'inherit' && !isVideoMode(r.videoMode)) throw new ProfileError('bad-overrides', 'bad-overrides', 'videoMode')
   const extraArgs = r.extraArgs ?? ''
   if (typeof extraArgs !== 'string' || extraArgs.length > 10_000) throw new ProfileError('bad-extra-args')
   const chatTemplate = r.chatTemplate === undefined || r.chatTemplate === '' ? null : r.chatTemplate
@@ -327,6 +330,7 @@ export function sanitizeForm(raw: unknown): ProfileForm {
   }
   return {
     overrides, extraArgs, chatTemplate,
+    ...(r.videoMode === undefined ? {} : { videoMode: r.videoMode }),
     ...(r.mtp === undefined ? {} : { mtp: sanitizeMtp(r.mtp) }),
     ...(r.runtime === undefined ? {} : { runtime: sanitizeRuntimeRef(r.runtime) }),
     ...(r.knowledge === undefined ? {} : { knowledge: sanitizeKnowledge(r.knowledge) }),
@@ -374,7 +378,14 @@ export function saveProfile(doc: ModelsDoc, modelId: string, name: string, form:
   if (chosen && deviceOk && !deviceOk(chosen)) throw new ProfileError('device-invalid')
   if (form.mtp) validateMtp(model, form.mtp, entries)
   const profile = model.profiles[name]!
-  // Other fields (per-profile preprocess overrides) are kept.
+  if (form.videoMode === 'inherit') {
+    if (profile.preprocess) {
+      delete profile.preprocess.videoMode
+      if (!Object.keys(profile.preprocess).length) delete profile.preprocess
+    }
+  } else if (form.videoMode) {
+    profile.preprocess = { ...profile.preprocess, videoMode: form.videoMode }
+  }
   profile.overrides = form.overrides
   profile.extraArgs = form.mtp ? mtpExtraArgs(form.extraArgs, form.mtp) : form.extraArgs
   if (form.mtp) model.draft = form.mtp.enabled && form.mtp.mode === 'file' ? form.mtp.draft : null

@@ -13,10 +13,11 @@ import { LOCALES, type LocaleCode } from '../../i18n/messages'
 import type { Acceleration, PlatformInfo, RuntimeSelection, RuntimeTarget } from './platform'
 import type { PublicStatus } from './public-entry'
 import type { ModelDir } from './types'
+import { isVideoMode, isVideoQuality } from './video-quality'
 
 export type SettingsErrorCode =
   | 'bad-request' | 'dir-path' | 'dir-duplicate' | 'dir-depth' | 'dir-in-use' | 'dir-limit'
-  | 'bad-param' | 'bad-extra-args' | 'bad-image' | 'bad-port' | 'bad-port-range' | 'bad-timeout'
+  | 'bad-param' | 'bad-extra-args' | 'bad-image' | 'bad-video' | 'bad-port' | 'bad-port-range' | 'bad-timeout'
   | 'bad-proxy' | 'bad-network' | 'bad-public-port' | 'bad-domain' | 'bad-mirror' | 'bad-max-loaded' | 'bad-on-no-room' | 'bad-locale' | 'bad-acceleration'
 
 export class SettingsError extends Error {
@@ -153,6 +154,18 @@ export function applyImagePreprocess(draft: Settings, raw: unknown): void {
   draft.preprocess.image = { enabled, maxEdge, quality, format: format as typeof cur.format }
 }
 
+function applyVideoPreprocess(draft: Settings, raw: unknown): void {
+  if (!isObj(raw) || !Object.keys(raw).length || Object.keys(raw).some(key => key !== 'mode' && key !== 'quality')) {
+    throw new SettingsError('bad-request')
+  }
+  const current = draft.preprocess.video
+  const mode = raw.mode === undefined ? current.mode : raw.mode
+  const quality = raw.quality === undefined ? current.quality : raw.quality
+  if (!isVideoMode(mode)) throw new SettingsError('bad-video', 'mode')
+  if (!isVideoQuality(quality)) throw new SettingsError('bad-video', 'quality')
+  draft.preprocess.video = { mode, quality }
+}
+
 export interface PortsPatch {
   port?: unknown
   portRange?: unknown
@@ -279,6 +292,7 @@ export interface SettingsPatch {
   /** CPU build defaults (Windows only, decision 36). */
   defaultsCpu?: unknown
   image?: unknown
+  video?: unknown
   server?: unknown
   public?: unknown
   /** Runtime preferences: autoUpdate, and acceleration (takes effect after restart). */
@@ -292,7 +306,7 @@ export interface SettingsPatch {
   setupDone?: unknown
 }
 
-const SECTIONS = ['modelDirs', 'defaults', 'defaultsCpu', 'image', 'server', 'public', 'setupDone', 'llamacpp', 'mirror', 'ui', 'network']
+const SECTIONS = ['modelDirs', 'defaults', 'defaultsCpu', 'image', 'video', 'server', 'public', 'setupDone', 'llamacpp', 'mirror', 'ui', 'network']
 
 /** Apply every section present in the patch; validation of any section failing aborts the whole patch. */
 export function applySettingsPatch(draft: Settings, patch: unknown, models: ModelsDoc, host: { os: NodeJS.Platform, arch?: string } = { os: process.platform, arch: process.arch }): void {
@@ -306,6 +320,7 @@ export function applySettingsPatch(draft: Settings, patch: unknown, models: Mode
     applyDefaults(draft, p.defaultsCpu, 'defaultsCpu', host)
   }
   if (p.image !== undefined) applyImagePreprocess(draft, p.image)
+  if (p.video !== undefined) applyVideoPreprocess(draft, p.video)
   if (p.server !== undefined) applyServer(draft, p.server)
   if (p.public !== undefined) applyPublic(draft, p.public)
   if (p.llamacpp !== undefined) {
@@ -373,6 +388,7 @@ export interface SettingsDoc {
   defaultsCpu?: LaunchDefaults
   builtinDefaultsCpu?: LaunchDefaults
   image: Settings['preprocess']['image']
+  video: Settings['preprocess']['video']
   network: Settings['network']
   mirror: Settings['mirror']
   /** Interface language (decision 18), so the page can show and change it without a restart. */

@@ -3,6 +3,7 @@ import sharp from 'sharp'
 import { DEFAULT_LOCALE, dictionaries } from '../../i18n/messages'
 import { defaultSettings, type ModelsDoc, type Settings } from '../../server/core/config'
 import { fmt, setLocale, t } from '../../server/core/i18n'
+import { VideoSampleError, type sampleVideo } from '../../server/core/video-sampler'
 import { LoadError } from '../../server/core/runner'
 import { activeBoundedWaits, bounded, createProxy, type ProxyEvent } from '../../server/core/proxy'
 import type { RequestRecord } from '../../server/core/request-log'
@@ -111,7 +112,7 @@ afterEach(async () => {
   for (const c of cleanups.splice(0)) await c()
 })
 
-function setup(opts: { models?: ModelsDoc, autoReady?: boolean, chunks?: number, gapMs?: number, heartbeatMs?: number, maxBodyBytes?: number, drainTimeoutMs?: number, finalEventTimeoutMs?: number, holdHeaders?: boolean, streamError?: boolean, speed?: SpeedMeter } = {}) {
+function setup(opts: { sampleVideo?: typeof sampleVideo, models?: ModelsDoc, autoReady?: boolean, chunks?: number, gapMs?: number, heartbeatMs?: number, maxBodyBytes?: number, drainTimeoutMs?: number, finalEventTimeoutMs?: number, holdHeaders?: boolean, streamError?: boolean, speed?: SpeedMeter } = {}) {
   const ups: Upstream[] = []
   const events: ProxyEvent[] = []
   const records: RequestRecord[] = []
@@ -127,6 +128,7 @@ function setup(opts: { models?: ModelsDoc, autoReady?: boolean, chunks?: number,
   })
   const proxy = createProxy({
     scheduler: sched,
+    sampleVideo: opts.sampleVideo,
     getModels: () => opts.models ?? MODELS,
     getSettings: () => settings,
     heartbeatMs: opts.heartbeatMs ?? 30,
@@ -938,4 +940,73 @@ test('video requires a local projector before scheduling, and reaches a vision m
   expect(ups[0]!.requests[0]!.body.messages).toEqual(messages)
   expect(records.at(-1)?.videos).toEqual({ count: 2, inlineBytes: 4, unknown: 0 })
   expect(JSON.stringify(records)).not.toContain('QUJD')
+})
+
+const videoChat = {
+  model: 'Alpha:RP',
+  messages: [{ role: 'user', content: [{ type: 'video_url', video_url: { url: 'data:video/mp4;base64,QUJD' } }] }],
+}
+
+test('profile frame mode runs before streaming, skips image recompression and logs counts only', async () => {
+  const models = structuredClone(MODELS)
+  models.models[0]!.profiles.RP!.preprocess!.videoMode = 'frames'
+  const frame = 'data:image/jpeg;base64,RlJBTUU='
+  const s = setup({ models, sampleVideo: async (bytes, options) => {
+    expect(Buffer.from(bytes).toString()).toBe('ABC')
+    expect(options).toMatchObject({ maxFrames: 32, maxEdge: 768 })
+    return [{ seconds: 2.5, url: frame }]
+  } })
+  const res = await s.post('/v1/chat/completions/', { ...videoChat, stream: true })
+  await res.text()
+  expect(res.status).toBe(200)
+  expect(s.ups[0]!.requests[0]!.body.messages[0].content).toEqual([
+    { type: 'text', text: '[Video 1 @ 00:00:02.500]' },
+    { type: 'image_url', image_url: { url: frame } },
+  ])
+  expect(s.records[0]!.videos).toMatchObject({ count: 1, frames: 1 })
+  expect(s.records[0]!.images).toBeNull()
+  expect(JSON.stringify(s.records)).not.toMatch(/QUJD|RlJBTUU/)
+})
+
+test('video failures are sanitized and never schedule a model', async () => {
+  let error: Error = new Error('private filename')
+  const s = setup({ sampleVideo: async () => { throw error } })
+  s.settings.preprocess.video.mode = 'frames'
+  const post = () => s.post('/v1/chat/completions', videoChat)
+  const bad = await post()
+  expect(bad.status).toBe(500)
+  expect(await bad.text()).not.toContain('private filename')
+  for (const [code, status] of [
+    ['video_busy', 503], ['video_invalid', 400], ['video_timeout', 504], ['video_tools_missing', 503], ['video_too_large', 413],
+  ] as const) {
+    error = new VideoSampleError(code)
+    const res = await post()
+    expect(res.status).toBe(status)
+    expect(await res.json()).toMatchObject({ error: { code } })
+  }
+  expect(s.ups).toHaveLength(0)
+})
+
+test('cancel during video extraction propagates to the worker and avoids model loading', async () => {
+  const controller = new AbortController()
+  const s = setup({ sampleVideo: async (_, { signal }) => {
+    controller.abort()
+    signal.throwIfAborted()
+    throw new Error('abort was not relayed')
+  } })
+  s.settings.preprocess.video.mode = 'frames'
+  const res = await s.proxy.handleV1(new Request('http://localhost/v1/chat/completions', {
+    method: 'POST', body: JSON.stringify(videoChat), signal: controller.signal,
+  }))
+  expect(res.status).toBe(499)
+  expect(s.ups).toHaveLength(0)
+})
+
+test('expanded frame payload cannot exceed the gateway body limit', async () => {
+  const s = setup({ maxBodyBytes: 256, sampleVideo: async () => [{ seconds: 0, url: 'x'.repeat(256) }] })
+  s.settings.preprocess.video.mode = 'frames'
+  const res = await s.post('/v1/chat/completions', videoChat)
+  expect(res.status).toBe(413)
+  expect(await res.json()).toMatchObject({ error: { code: 'video_too_large' } })
+  expect(s.ups).toHaveLength(0)
 })

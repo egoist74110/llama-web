@@ -34,6 +34,7 @@ export function describeSettings(): SettingsDoc {
     builtinDefaults: DEFAULT_LAUNCH_DEFAULTS,
     ...(hasCpuChannel(ctx.platform) ? { defaultsCpu: s.defaultsCpu, builtinDefaultsCpu: DEFAULT_CPU_DEFAULTS } : {}),
     image: s.preprocess.image,
+    video: s.preprocess.video,
     mirror: s.mirror,
     network: s.network,
     ui: s.ui,

@@ -1,6 +1,7 @@
 // External upstreams (decision 56): other OpenAI-compatible services llama-web forwards to. Pure module (no
 // Nitro). The list lives in data/upstreams.json; the upstream API keys live in data/secrets.json
 // (`upstreamKeys`, by upstream id) and never appear in a view, a log or an event.
+import { isVideoMode, type VideoPreprocess } from './video-quality'
 import { randomBytes } from 'node:crypto'
 import { ArgsSyntaxError, splitArgs } from './args'
 import type { SecretsDoc } from './keys'
@@ -30,6 +31,7 @@ export interface Upstream {
   /** Link to the upstream's own monitor page (only opened by the user); '' = none. */
   monitorUrl: string
   imageCompress: ImageCompressMode
+  videoMode?: VideoPreprocess['mode'] | 'inherit'
   /** Runs on this machine (shares its GPU / memory). Default true. */
   local: boolean
   /** While it runs, llama-web's own llama-servers are unloaded and none may load (default true; only used when `local`). */
@@ -108,7 +110,7 @@ export type UpstreamErrorCode =
   | 'bad-key'
   | 'bad-name' | 'name-taken' | 'name-local-conflict' | 'bad-url' | 'url-self' | 'bad-monitor-url'
   | 'rollback-failed'
-  | 'bad-model' | 'not-found' | 'too-many' | 'bad-mode' | 'bad-start-command' | 'bad-start-cwd' | 'bad-knowledge' | 'kb-not-found'
+  | 'bad-model' | 'not-found' | 'too-many' | 'bad-mode' | 'bad-video-mode' | 'bad-start-command' | 'bad-start-cwd' | 'bad-knowledge' | 'kb-not-found'
   | 'bad-command-name' | 'command-name-taken' | 'too-many-commands' | 'command-needed'
 
 export class UpstreamError extends Error {
@@ -273,6 +275,12 @@ export function cleanModelIds(raw: unknown): string[] {
   return out
 }
 
+function cleanVideoMode(raw: unknown) {
+  if (raw === undefined || raw === 'inherit') return 'inherit'
+  if (isVideoMode(raw)) return raw
+  throw new UpstreamError('bad-video-mode')
+}
+
 function cleanMode(raw: unknown): ImageCompressMode {
   if (raw === undefined || raw === null) return 'inherit'
   if (raw === 'inherit' || raw === 'on' || raw === 'off') return raw
@@ -295,6 +303,7 @@ export function normalizeUpstreams(doc: UpstreamsDoc): UpstreamsDoc {
       u.baseUrl = cleanBaseUrl(u.baseUrl)
       u.monitorUrl = cleanMonitorUrl(u.monitorUrl)
       u.imageCompress = cleanMode(u.imageCompress)
+      u.videoMode = cleanVideoMode(u.videoMode)
       u.models = cleanModelIds(u.models)
       u.manualModels = cleanModelIds(u.manualModels)
       u.startCommands = cleanStartCommands(u.startCommands)
@@ -370,6 +379,7 @@ export interface UpstreamForm {
   baseUrl?: unknown
   monitorUrl?: unknown
   imageCompress?: unknown
+  videoMode?: unknown
   local?: unknown
   exclusive?: unknown
   manualModels?: unknown
@@ -436,6 +446,7 @@ export function createUpstream(draft: UpstreamsDoc, form: UpstreamForm, ctx: Edi
   while (ids.has(id))
   const u: Upstream = {
     id, name, baseUrl: cleanBaseUrl(form.baseUrl, ctx.selfPorts), monitorUrl: cleanMonitorUrl(form.monitorUrl),
+    videoMode: cleanVideoMode(form.videoMode),
     imageCompress: cleanMode(form.imageCompress), local: form.local !== false, exclusive: form.exclusive !== false,
     startCommands: formCommands(form, null, ctx), startCwd: cleanStartCwd(form.startCwd), stopOnExit: form.stopOnExit === true,
     models: [], manualModels: cleanModelIds(form.manualModels), testedAt: '',
@@ -460,6 +471,7 @@ export function updateUpstream(draft: UpstreamsDoc, id: unknown, form: UpstreamF
     if (url !== u.baseUrl) { u.baseUrl = url; u.models = []; u.testedAt = '' }
   }
   if (form.monitorUrl !== undefined) u.monitorUrl = cleanMonitorUrl(form.monitorUrl)
+  if (form.videoMode !== undefined) u.videoMode = cleanVideoMode(form.videoMode)
   if (form.imageCompress !== undefined) u.imageCompress = cleanMode(form.imageCompress)
   if (form.local !== undefined) u.local = form.local === true
   if (form.exclusive !== undefined) u.exclusive = form.exclusive === true
