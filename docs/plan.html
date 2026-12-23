@@ -121,6 +121,7 @@ li.task .when{color:var(--ok);font-size:12px;white-space:nowrap}
   <a href="#s15">阶段 15 · 知识库</a>
   <a href="#s16">阶段 16 · 联网搜索</a>
   <a href="#s17">阶段 17 · 跟进 llama.cpp v1.0</a>
+  <a href="#s18">阶段 18 · 视频理解</a>
   <a href="#changelog">变更记录</a>
   <div class="overall">总进度 <span id="overall-text">0/0</span><div class="bar"><i id="overall-bar"></i></div></div>
 </nav>
@@ -309,6 +310,7 @@ li.task .when{color:var(--ok);font-size:12px;white-space:nowrap}
     <tr><td>68</td><td>外部服务可存多条命名的启动命令（用户 2026-11-05 确认）</td><td>起因：同一个外部服务常有几种启动方式（例如带 / 不带联网）。<b>规则</b>：① 每个上游有一个有序的启动命令列表 <code>startCommands</code>（<code>[{ id, name, command }]</code>，最多 10 条，名称最多 24 字符、不分大小写不能重名；<code>upstreams.json</code> v4 迁移：旧的 <code>startCommand</code> 变成 id 为 <code>default</code> 的第一条，名称为空，界面显示「默认」）。② 第一条（<code>default</code>）永远存在、永远排第一：可以改名，不能删除，命令可以为空；其余几条必须有名称和命令。工作目录仍是整个上游共用一个。③ 点「启动」时：只有一条可运行的命令就直接确认；多条时弹框里<b>按名称</b>让用户选一条，不替用户猜；<code>POST /api/upstreams/:id/start</code> 带 <code>commandId</code>，多条却没带返回 <code>command-required</code>，id 不存在返回 <code>unknown-command</code>。④ 添加：启动弹框里和编辑面板里都可以添加（名称 + 命令）；弹框里添加后保存并自动选中。编辑面板里是下拉框，可改名、改命令、删除（默认条除外）。⑤ <b>停止与强制停止与命令无关</b>：追踪键是上游 id，记的是进程身份（pid + 可执行文件 + 创建时间），不记命令文本；改名、改命令、删命令都不影响正在运行的进程的停止、强制停止（决定 66）和退出时停止（决定 60）。实现：<code>server/core/upstreams.ts</code>、<code>server/core/upstream-launcher.ts</code></td></tr>
     <tr><td>69</td><td>知识库可持续维护：条目、版本与给外部 agent 的写接口（用户 2026-11-15 确认）</td><td>起因：知识库只能上传和删除整份文件，加一条新内容只能再传一个文件（越来越碎）或删掉旧的重传（旧的丢了）；用户希望外部 agent（Claude Code 等）按自己写的规矩直接整理知识库，例如把一部参考小说整理进文风库。llama-web 不做提炼、合并这类加工，只提供存储、版本、说明和接口。<b>规则</b>：① <b>两种内容</b>：<b>原文</b>（即原来的文档：上传的文件，或 agent 存入的长文本，例如整部小说；只能新增和删除，不能编辑）与<b>条目</b>（一条知识：标题 1–200 字、正文 1–20,000 字、标签 ≤ 20 个；可编辑）。两者存在同一个库文件里，都分块、都参与检索（条目正文按 Markdown 分块，条目的标签作用到它的每一块，和正文里的标签行合并）；检索结果标明 <code>entry</code> / <code>source</code>，条目带 id 与版本号。② <b>版本</b>：条目的每次新增、修改、删除、恢复、回退都存一个版本（版本号递增，记标题、正文、标签、操作、操作者、时间），一直保留；回退是用旧版本的内容写一个新版本，不改写历史。③ <b>回收站</b>：删除条目或原文都先进回收站（不参与检索，可恢复，恢复时重新分块并取向量）；只有管理界面能在回收站里永久删除，要确认。没有存原文的旧文档（决定 65 ⑭ 之前上传的）不能恢复，删除时直接删掉（界面提示）。④ <b>并发</b>：修改、删除、回退条目都要带上读到的版本号 <code>baseVersion</code>，和当前版本不一致时返回 409 <code>version_conflict</code> 并附带当前内容，不覆盖别人的修改。⑤ <b>使用说明</b>：每个知识库一段说明（<code>knowledge.json</code> 升到 v2，加 <code>guide</code>，≤ 20,000 字；空 = 内置默认说明，中英文各一份），由用户在管理界面编辑，写这个库是干什么的、怎么组织、加内容的规矩。<code>guideRev</code> 是生效说明全文的短哈希。外部的写操作必须带 <code>guide_rev</code>，和当前不一致（或没带）时不执行，返回 <code>guide_required</code> 并提示先读说明；不需要会话状态，说明改了以后 agent 也会被迫重读。读操作不要求。⑥ <b>变更记录</b>：每个知识库记下所有写操作（时间、操作者、操作、条目 / 原文、版本），管理界面可看；操作者是「管理界面」、「本机」或 API key 的名称。⑦ <b>外部接口</b>（扩展决定 65 ⑦，REST 与 MCP 共用同一实现）：读——<code>list_knowledge_bases</code>、<code>kb_guide</code>、<code>search_knowledge</code>、<code>list_entries</code>、<code>get_entry</code>、<code>get_entry_history</code>、<code>list_sources</code>、<code>read_source</code>（按字符分段读原文，每次 ≤ 20,000 字）；写——<code>add_entry</code>、<code>update_entry</code>、<code>delete_entry</code>、<code>add_source</code>（文本）。永久删除和回退只在管理界面。⑧ <b>权限</b>（扩展决定 65 ⑧）：API key 加「可写知识库」开关（默认关），写操作还要在该 key 的知识库白名单内，否则 403 <code>kb_read_only</code>；本机 / 局域网照决定 65 ⑧ 不受限。公网入口进来的写操作同样按 key 判断。⑨ <b>不做</b>：llama-web 自己的提炼 / 合并流水线、原文编辑、版本自动清理；本机模型与外部上游的工具循环（决定 65 ⑪）不加写工具。实现：阶段 15（15-7、15-3、15-8）</td></tr>
     <tr><td>70</td><td>跟进 llama.cpp v0.6 – v1.0.0（用户 2026-11-19 确认做 A+B 两组）</td><td>起因：llama.cpp 2026-11-13 发布 v1.0.0（C API 开始语义化版本），上次系统适配停在 b11146（v0.5.0）。<b>规则</b>：① GGUF 认识新的张量 / 文件类型 NVFP4、Q1_0、Q2_0、F8_E4M3，大小与内存估算按真实块大小算。② KV 缓存类型加 <code>f8_e4m3</code>（每元素 1 字节；ggml 不把它算作量化类型，V 缓存用它不要求 Flash Attention）。③ 参数与缓存类型是否被支持，以<b>当前运行时自己的 <code>--help</code></b> 为准（不写死版本号）：最终参数里有它不认识的参数（如 v1.0.0 删除的 <code>--defrag-thold</code>）或不支持的缓存类型时，保存检查报错；读不到 help 时不判断。④ 内存估算识别 <code>--cpu-moe</code> / <code>--n-cpu-moe</code>（前 N 层的专家权重算在内存里）与 <code>--moe-cache-mib</code>（加到承担层的显卡上）；本轮不加表单字段，只认额外参数。⑤ 转发到 llama-server 与外部上游时不带浏览器的 <code>Origin</code> 和 <code>Sec-Fetch-*</code>（与官方 router 一致；否则开了 <code>--tools</code> / <code>--agent</code> / MCP 的 llama-server 会拒绝经网关的浏览器请求）。⑥ <code>/v1/audio/speech</code>（语音合成）走现有的按 <code>model</code> 通用转发，音频原样透传。⑦ 更新检查显示稳定版号（如「v1.0.0（b12359）」）；更新器仍按 <code>releases/latest</code> 的 <code>nightly-tag.txt</code> 取构建。⑧ 不做（C 组，暂缓）：<code>/v1/models</code> 模态字段、<code>--load-mode dio</code> 选项、PLE 外部分片、<code>/v1/realtime</code>（WebSocket）、内网图片 URL（llama-server 默认拒绝，保持默认）。实现：阶段 17（17-1）</td></tr>
+    <tr><td>71</td><td>原生视频理解（2026-12-23）</td><td>补充决定 11、55、56。聊天使用 video_url，API 的 video_url / input_video 交给原后端。仅本地要求 mmproj，外部服务自行判断。浏览器本地保存，逐轮重发。单视频 48 MiB、单图 20 MiB、会话附件共 64 MiB，API 请求体仍限 100 MiB。网关不主动下载、解码或记录视频内容。运行库支持时可补入抽帧参数，默认不改已有方案。</td></tr>
   </table>
 </section>
 
@@ -1237,9 +1239,19 @@ ready ──进程意外退出──▶ crashed ──下一个请求──▶ l
   </ul>
 </section>
 
+<section id="s18" class="stage">
+  <div class="stage-head"><h2>阶段 18 · 视频理解</h2><div class="stage-meta"><span class="count"></span><div class="bar"><i></i></div></div></div>
+  <ul class="tasks">
+    <li class="task" data-done="true"><span class="t">18-1 原生视频消息构造与历史附件预算、本地缺少 mmproj 时提前拒绝、外部透传、视频统计脱敏、运行库抽帧参数预设（决定 71，单元与模拟后端测试）</span><span class="when">2026-12-23</span></li>
+    <li class="task" data-done="false"><span class="t">18-1 真机验收：聊天上传、拖放与播放，模型配置检测，短片画面顺序、追问及外部模型验证</span><span class="when"></span></li>
+    <li class="task" data-done="false"><span class="t">18-2 可选抽帧兼容模式：为只支持多图的模型提供带时间戳的有限帧序列，限制资源、支持取消。不自动降级。</span><span class="when"></span></li>
+  </ul>
+</section>
+
 <section id="changelog">
   <h2>变更记录</h2>
   <table>
+    <tr><td>2026-12-23</td><td>决定 71，新增阶段 18。原生视频输入优先，网关抽帧留到 18-2。</td></tr>
     <tr><td>2026-11-19</td><td>17-1 完成（GPT 6.2 Sol 实现后端、Gemini 4 Hydrogen 实现前端，Opus 5.5 规格、审查并补了命令预览警告文案与侧边栏 / 运行库列表的稳定版号）：GGUF 新类型、<code>f8_e4m3</code> KV 缓存、按运行时 <code>--help</code> 检查参数与缓存类型（只在保存检查时，启动与准入不判断）、MoE 专家放内存的估算、转发去掉 <code>Origin</code> / <code>Sec-Fetch-*</code>、<code>/v1/audio/speech</code> 透传测试、更新检查显示「v1.0.0（b12359）」、<code>--version</code> 解析加固。真机一项等用户验证</td></tr>
     <tr><td>2026-11-19</td><td>新增关键决定 70（用户 2026-11-19 确认 A+B 两组）：跟进 llama.cpp v0.6 – v1.0.0——GGUF 新类型、<code>f8_e4m3</code> KV 缓存、按运行时 <code>--help</code> 检查参数与缓存类型、MoE 专家放内存的估算、转发去掉 <code>Origin</code> / <code>Sec-Fetch-*</code>、<code>/v1/audio/speech</code> 透传、稳定版号显示；新增阶段 17（17-1）。C 组（模态字段、dio、PLE、realtime、内网图片 URL）暂缓</td></tr>
     <tr><td>2026-11-16</td><td>15-8 完成（Sonnet 5.5 实现，Opus 5.5 审查并在浏览器里检查）：「知识库」页分「条目 / 原文 / 回收站 / 变更记录 / 使用说明」；条目新建与编辑（版本冲突时保留草稿、可对比）、历史与逐行对比、回退；回收站恢复与永久删除确认；变更记录的操作者显示为「管理界面 / 本机 / API key：名称」；使用说明编辑与恢复默认；API key 的知识库权限弹窗；「接入」页的 MCP 地址、REST 示例与给 agent 的示例提示词。<code>GET /api/kb/:id/entries</code> 多返回条目级标签统计</td></tr>

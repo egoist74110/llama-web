@@ -1,7 +1,7 @@
 <script setup lang="ts">
 // One message bubble. Model text goes through renderMarkdown, which escapes everything first.
 import { t } from '../composables/useLocale'
-import { renderMarkdown, type ChatMessage } from '~/utils/chat'
+import { isVideo, renderMarkdown, type ChatMessage } from '~/utils/chat'
 
 const props = defineProps<{ message: ChatMessage, streaming?: boolean, canRegenerate?: boolean }>()
 defineEmits<{ regenerate: [] }>()
@@ -22,7 +22,10 @@ const speed = computed(() => {
 
     <div v-if="message.role === 'user'" class="flex max-w-[85%] flex-col gap-2 rounded-xl bg-[var(--lw-accent)] px-3.5 py-2.5 text-white">
       <div v-if="message.images.length" class="flex flex-wrap gap-2">
-        <img v-for="(u, i) in message.images" :key="i" :src="u" :alt="M.image" class="max-h-40 max-w-full rounded-lg">
+        <template v-for="(u, i) in message.images" :key="i">
+          <video v-if="isVideo(u)" :src="u" controls playsinline preload="metadata" :aria-label="t.chat.videoTitle" class="max-h-72 max-w-full rounded-lg" />
+          <img v-else :src="u" :alt="M.image" class="max-h-40 max-w-full rounded-lg">
+        </template>
       </div>
       <p v-if="message.content" class="m-0 whitespace-pre-wrap text-sm [overflow-wrap:anywhere]">
         {{ message.content }}

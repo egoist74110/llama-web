@@ -44,7 +44,7 @@ test('markdown: model output can never inject HTML or scripts', () => {
   expect(renderMarkdown('```\n<script>x</script>\n```')).not.toContain('<script>')
 })
 
-import { dataUrlBytes, imageLimit, MAX_IMAGE_BYTES, MAX_SESSION_IMAGE_BYTES, newMessage, streamChat, titleFrom, toRequestMessages, type ChatSession } from '../../app/utils/chat'
+import { MAX_VIDEO_BYTES, sessionImageBytes, dataUrlBytes, imageLimit, MAX_IMAGE_BYTES, MAX_SESSION_IMAGE_BYTES, newMessage, streamChat, titleFrom, toRequestMessages, type ChatSession } from '../../app/utils/chat'
 import { memoryBackend } from '../../app/utils/chat-db'
 
 test('image limits and title', () => {
@@ -134,4 +134,18 @@ test('a removed conversation is not written back by a save that comes later', as
   expect(await b.all()).toEqual([])
   await b.put({ ...s, id: 'y' })
   expect((await b.all()).map(x => x.id)).toEqual(['y'])
+})
+
+test('video and image history retains order and shares a decoded attachment budget', () => {
+  const clip = 'data:video/mp4;base64,QUJD'
+  const pic = 'data:image/png;base64,QQ=='
+  const messages = [newMessage('user', '', [clip, pic]), newMessage('assistant', 'ok'), newMessage('user', 'again')]
+  expect(sessionImageBytes({ messages })).toBe(4)
+  expect(imageLimit(MAX_VIDEO_BYTES, 0, true)).toBeNull()
+  expect(imageLimit(MAX_VIDEO_BYTES + 1, 0, true)).toBe('single')
+  expect(imageLimit(MAX_VIDEO_BYTES, MAX_IMAGE_BYTES, true)).toBe('total')
+  expect(toRequestMessages(messages)).toEqual([
+    { role: 'user', content: [{ type: 'video_url', video_url: { url: clip } }, { type: 'image_url', image_url: { url: pic } }] },
+    { role: 'assistant', content: 'ok' }, { role: 'user', content: 'again' },
+  ])
 })

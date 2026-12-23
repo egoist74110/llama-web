@@ -212,7 +212,7 @@ async function refreshPreview() {
     const err = e as { data?: { message?: string }, message?: string }
     if (mine === seq) previewError.value = err.data?.message ?? err.message ?? t.models.edit.preview.failed
   } finally {
-    if (mine === seq) previewing.value = false
+    if (mine === seq) { previewing.value = false; videoPending.value = false }
   }
 }
 
@@ -238,7 +238,16 @@ async function refreshCheck(fresh = false) {
   }
 }
 
+const videoPending = ref(false)
+function addVideoPreset() {
+  const preset = preview.value?.video?.preset
+  if (preset && !previewing.value && preview.value?.ok) {
+    state.extraArgs = [state.extraArgs.trim(), preset].filter(Boolean).join(' ')
+  }
+}
+
 function schedule() {
+  videoPending.value = true
   clearTimeout(timer)
   if (!props.active || invalidKeys.value.length || gpuInvalid.value || mtpInvalid.value || limitInvalid.value) return
   timer = setTimeout(() => { void refreshPreview(); void refreshCheck() }, 250)
@@ -406,6 +415,18 @@ const globalExtra = computed(() => props.defaults.extraArgs?.trim())
       <h4 class="text-sm font-medium text-highlighted">
         {{ edit.form.extraArgs }}
       </h4>
+      <div v-if="preview?.video" class="space-y-1 rounded-lg bg-elevated p-3">
+        <p class="text-sm font-medium">{{ t.chat.videoSetup }}</p>
+        <p v-if="preview.video.onPath !== null" :class="preview.video.onPath ? 'text-muted' : 'text-warning'" class="text-xs">
+          {{ preview.video.onPath ? t.chat.videoFound : t.chat.videoMissing }}
+        </p>
+        <template v-if="preview.video.preset">
+          <p class="text-xs text-muted">{{ t.chat.videoHelp }}</p>
+          <UButton size="xs" variant="soft" :disabled="videoPending || previewing || !!previewError || !preview.ok" @click="addVideoPreset">
+            {{ t.chat.videoPreset }}
+          </UButton>
+        </template>
+      </div>
       <UTextarea
         v-model="state.extraArgs"
         :rows="3"

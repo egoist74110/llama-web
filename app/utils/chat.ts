@@ -109,7 +109,7 @@ export interface ChatMessage {
   role: 'user' | 'assistant'
   content: string
   reasoning: string
-  /** Images as data URLs (user messages only). */
+  /** Images and videos as data URLs (user messages only). */
   images: string[]
   stats: ChatStats | null
   /** Shown instead of / after the text when the request failed or was cut off. */
@@ -129,25 +129,27 @@ export interface ChatSession {
   messages: ChatMessage[]
 }
 
-// Images are compressed by the server before they reach the model, so the limits only guard the browser store.
+// Leave headroom for base64 expansion and text in the 100 MiB JSON request.
+export const MAX_VIDEO_BYTES = 48 * 1024 * 1024
+export const isVideo = (url: string) => url.startsWith('data:video/')
 export const MAX_IMAGE_BYTES = 20 * 1024 * 1024
-export const MAX_SESSION_IMAGE_BYTES = 200 * 1024 * 1024
+export const MAX_SESSION_IMAGE_BYTES = 64 * 1024 * 1024
 
 export const newId = () => `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`
 
 /** Decoded size of a base64 data URL. */
 export function dataUrlBytes(url: string): number {
   const i = url.indexOf(',')
-  const b64 = i < 0 ? '' : url.slice(i + 1)
-  return Math.floor(b64.length * 3 / 4) - (b64.endsWith('==') ? 2 : b64.endsWith('=') ? 1 : 0)
+  if (i < 0) return 0
+  return Math.floor((url.length - i - 1) * 3 / 4) - (url.endsWith('==') ? 2 : url.endsWith('=') ? 1 : 0)
 }
 
 export const sessionImageBytes = (s: Pick<ChatSession, 'messages'>) =>
   s.messages.reduce((n, m) => n + m.images.reduce((k, u) => k + dataUrlBytes(u), 0), 0)
 
-/** Why an image of `bytes` cannot be added to a session already holding `used` bytes of images. */
-export function imageLimit(bytes: number, used: number): 'single' | 'total' | null {
-  if (bytes > MAX_IMAGE_BYTES) return 'single'
+/** Check the outgoing media budget, including prior turns. */
+export function imageLimit(bytes: number, used: number, video = false): 'single' | 'total' | null {
+  if (bytes > (video ? MAX_VIDEO_BYTES : MAX_IMAGE_BYTES)) return 'single'
   if (used + bytes > MAX_SESSION_IMAGE_BYTES) return 'total'
   return null
 }
@@ -163,7 +165,7 @@ export function newMessage(role: ChatMessage['role'], content = '', images: stri
   return { id: newId(), role, content, reasoning: '', images, stats: null, error: null, at: Date.now() }
 }
 
-/** OpenAI `messages` of a conversation: failed or empty replies are left out, images become `image_url` parts. */
+/** OpenAI `messages` of a conversation: failed or empty replies are left out, media stay in attachment order. */
 export function toRequestMessages(messages: ChatMessage[]): Array<{ role: string, content: unknown }> {
   const out: Array<{ role: string, content: unknown }> = []
   for (const m of messages) {
@@ -174,7 +176,9 @@ export function toRequestMessages(messages: ChatMessage[]): Array<{ role: string
     out.push({
       role: 'user',
       content: m.images.length
-        ? [...(m.content ? [{ type: 'text', text: m.content }] : []), ...m.images.map(url => ({ type: 'image_url', image_url: { url } }))]
+        ? [...(m.content ? [{ type: 'text', text: m.content }] : []), ...m.images.map(url => isVideo(url)
+            ? { type: 'video_url', video_url: { url } }
+            : { type: 'image_url', image_url: { url } })]
         : m.content,
     })
   }

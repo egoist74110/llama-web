@@ -40,6 +40,7 @@ export interface RequestRecord {
   promptTokens: number | null
   completionTokens: number | null
   images: ImageSummary | null
+  videos?: { count: number, inlineBytes: number, unknown: number }
   /** Allow-listed request parameters (reasoning, sampling, limits), plus `messages` / `tools` counts. */
   params: Record<string, string | number | boolean>
   /**
@@ -230,4 +231,30 @@ function lastNumber(text: string, key: string): number | null {
   let last: number | null = null
   for (let m = re.exec(text); m; m = re.exec(text)) last = Number(m[1])
   return last
+}
+
+/** Count chat attachments only. Never fetch, decode, or retain a URL or its payload. */
+export function summarizeVideos(body: unknown): RequestRecord['videos'] {
+  const messages = (body as { messages?: unknown } | null)?.messages
+  if (!Array.isArray(messages)) return
+  let count = 0
+  let inlineBytes = 0
+  let unknown = 0
+  for (const message of messages) {
+    if (!Array.isArray(message?.content)) continue
+    for (const part of message.content) {
+      if (part?.type !== 'video_url' && part?.type !== 'input_video') continue
+      count++
+      const media = part[part.type]
+      const value = typeof media === 'string' ? media : media?.data ?? media?.url
+      if (typeof value !== 'string') { unknown++; continue }
+      const prefix = /^data:video\/[^,;]+;base64,/i.exec(value)?.[0]
+      if (!prefix && typeof media?.data !== 'string') { unknown++; continue }
+      const data = value.slice(prefix?.length ?? 0)
+      const padding = data.endsWith('==') ? 2 : data.endsWith('=') ? 1 : 0
+      if (!data || data.length % 4 || /[^a-zA-Z0-9+/]/.test(data.slice(0, data.length - padding))) { unknown++; continue }
+      inlineBytes += data.length / 4 * 3 - padding
+    }
+  }
+  return count ? { count, inlineBytes, unknown } : undefined
 }

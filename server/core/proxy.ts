@@ -11,7 +11,7 @@
 import type { ModelsDoc, Settings } from './config'
 import { fmt, t } from './i18n'
 import { resolvePreprocessOptions, runPreprocess, type PreprocessResult } from './preprocess'
-import { sourceOf, summarizeImages, summarizeParams, UsageTap, type KnowledgeSummary, type RequestMeta, type RequestRecord, type WebSearchSummary } from './request-log'
+import { sourceOf, summarizeImages, summarizeParams, summarizeVideos, UsageTap, type KnowledgeSummary, type RequestMeta, type RequestRecord, type WebSearchSummary } from './request-log'
 import { findModel, hasImages, listModelNames, resolveTarget, type RouteResult } from './routing'
 import { findExternal, listExternalNames, type ExternalRoute, type Upstream, type UpstreamsDoc } from './upstreams'
 import { isJobId, jobOwnerOf, matchJobCreate, matchJobFollowUp, sameOwner, type AsyncJobApi, type JobRegistry } from './async-jobs'
@@ -178,6 +178,7 @@ class RequestTrace {
   profile: string | null = null
   stream = false
   params: RequestRecord['params'] = {}
+  videos: RequestRecord['videos']
   images: RequestRecord['images'] = null
   /** Knowledge used (decision 65 ⑫); the tool loop keeps counting into it. */
   knowledge: KnowledgeSummary | null = null
@@ -226,7 +227,7 @@ class RequestTrace {
         id: this.id, at: this.at, source, keyName, method: this.req.method, path: new URL(this.req.url).pathname,
         modelId: this.modelId, modelName: this.modelName, profile: this.profile, stream: this.stream,
         status, outcome, error, durationMs: Date.now() - this.at,
-        promptTokens, completionTokens, images: this.images, params: this.params, knowledge: this.knowledge, webSearch: this.webSearch,
+        promptTokens, completionTokens, images: this.images, ...(this.videos && { videos: this.videos }), params: this.params, knowledge: this.knowledge, webSearch: this.webSearch,
       })
     } catch { /* a broken listener must not affect the request */ }
   }
@@ -1332,6 +1333,7 @@ export function createProxy(deps: ProxyDeps) {
 
     trace.stream = !!json && typeof json === 'object' && json.stream === true
     trace.params = summarizeParams(json)
+    if (path === '/v1/chat/completions') trace.videos = summarizeVideos(json)
     const models = deps.getModels()
     const emb = embeddingOf(modelField)
     if (emb) return forwardEmbedding(req, trace, emb, path + url.search, raw)
@@ -1347,6 +1349,9 @@ export function createProxy(deps: ProxyDeps) {
     let body = raw
     let tool: ToolRun | null = null
     if (json && typeof json === 'object') {
+      if (trace.videos && !model.mmproj) {
+        return errorResponse(400, 'video_without_mmproj', fmt(t.api.videoWithoutMmproj, { model: model.name }))
+      }
       if (hasImages(json) && !model.mmproj) {
         return errorResponse(400, 'image_without_mmproj', fmt(t.api.imageWithoutMmproj, { model: model.name }))
       }

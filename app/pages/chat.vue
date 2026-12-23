@@ -79,9 +79,11 @@ const messages = computed(() => c.current.value?.messages ?? [])
           />
         </div>
         <ChatComposer
+          :key="c.current.value?.id"
           :busy="c.busy.value"
+          :external="!!c.option.value?.external"
           :can-send="!!c.option.value"
-          :vision="!!c.option.value?.hasMmproj"
+          :vision="!!(c.option.value?.hasMmproj || c.option.value?.external)"
           :used-bytes="used"
           @send="onSend"
           @stop="c.stop"

@@ -1,6 +1,7 @@
 // Turn a scheduler target into a concrete llama-server launch: executable, resolved file
 // paths and the argument builder. Configuration problems throw LaunchConfigError so the
 // scheduler records them as a load failure.
+import { videoOptions } from './video'
 import { existsSync } from 'node:fs'
 import { join } from 'node:path'
 import { buildLaunchArgs, cmdProgramMayExpand, formatCmdCommand, formatPosixCommand, groupArgs, groupValue, type ArgWarning, type BuildInput, type LaunchDefaults, type LaunchParams, type ParamOverrides, type ParamValue } from './args'
@@ -203,6 +204,7 @@ export interface LaunchPreview {
   requestedGpuLayers: ParamValue
   /** Configured files that do not exist (the command still shows where they are expected). */
   missing: Array<'model' | 'mmproj' | 'draft' | 'chatTemplate' | 'runtime'>
+  video?: ReturnType<typeof videoOptions>
   /** The port is allocated at start; this is only the first port of the range. */
   port: number
 }
@@ -264,6 +266,7 @@ export function previewLaunch(input: PreviewInput): LaunchPreview {
   const warnings = [...built.warnings, ...extra]
   if (win && cmdProgramMayExpand(program)) warnings.push({ code: 'preview-program-percent', severity: 'warning' })
   return {
+    video: model.mmproj && exe && exists(exe) ? videoOptions(input.deviceInfo?.flags, built.args) : undefined,
     command: win ? formatCmdCommand(program, built.args) : formatPosixCommand(program, built.args),
     shell: win ? 'cmd' : 'posix', args: built.args,
     ok: built.ok && !extra.some(w => w.severity === 'error'), warnings, effective: built.effective, requestedGpuLayers: built.requestedGpuLayers, missing, port, runtime, device: built.device,

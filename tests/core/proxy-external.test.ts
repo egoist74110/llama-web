@@ -296,3 +296,19 @@ async function fakeStatusText(s: ReturnType<typeof setup>): Promise<string> {
   const res = await s.proxy.handleV1(new Request('http://x/v1/chat/completions', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ model: 'Strata-q' }) }))
   return res.statusText
 }
+
+test('external video parts bypass image compression and URLs stay out of logs', async () => {
+  const up = fakeUpstream()
+  const s = setup({ upstreamUrl: up.url, mode: 'on' })
+  const messages = [{ role: 'user', content: [
+    { type: 'input_video', input_video: { url: 'https://example.com/private.mp4' } },
+    { type: 'video_url', video_url: { url: 'data:video/mp4;base64,QQ==' } },
+  ] }]
+  const res = await s.post({ model: 'Strata-q', messages })
+  await res.text()
+  expect(res.status).toBe(200)
+  expect(up.seen[0]!.body.messages).toEqual(messages)
+  expect(s.records[0]!.videos).toEqual({ count: 2, inlineBytes: 1, unknown: 1 })
+  expect(JSON.stringify(s.records)).not.toContain('private.mp4')
+  expect(s.acquired()).toBe(0)
+})

@@ -88,6 +88,28 @@ flowchart LR
 - **界面**：总览 / 模型 / 接入 / 对话 / 日志 / 设置；中文 / English 在左侧栏切换，立即生效；跟随系统深浅色
 - **应用更新**：Windows 桌面版可自动下载、双重校验后安装；Mac 桌面版和源码版提示新版本，手动更新
 
+### 视频理解
+
+在「对话」中点击回形针，或把视频拖到输入框。单个视频最多 48 MiB，单张图片最多 20 MiB，同一对话的附件合计最多 64 MiB。浏览器保存对话，后续每轮都会重发历史附件。换到外部模型后，历史也会发给该服务。需要避免共享时请新建对话。
+
+- **本地**需要支持视频的 llama.cpp、模型与配套 mmproj。在「模型 → 编辑配置方案 → 额外参数」查看 FFmpeg 和 FFprobe 检测结果。可用 `--video-ffmpeg-dir` 指定目录。支持相关参数的运行库可一键补入 `--video-fps 1 --video-timestamp-interval 5000`，重启模型后生效。长视频可能超出上下文，建议先剪短或降低帧率。
+- **外部**需要上游识别 `video_url` 和内嵌视频。网关不下载远程视频，不抽帧，声音能否被理解取决于后端和模型。
+
+调用 `POST /v1/chat/completions` 时，替换下面的模型名和 Base64 占位符。API 也透传 `input_video`，整个请求体上限为 100 MiB，包含编码和历史消息。请求记录只统计视频数量和可计算的内嵌大小。
+
+```json
+{
+  "model": "example-model",
+  "messages": [{
+    "role": "user",
+    "content": [
+      { "type": "video_url", "video_url": { "url": "data:video/mp4;base64,<BASE64>" } },
+      { "type": "text", "text": "请按时间顺序描述画面变化。" }
+    ]
+  }]
+}
+```
+
 ## 安装
 
 ### Windows 桌面版（推荐）

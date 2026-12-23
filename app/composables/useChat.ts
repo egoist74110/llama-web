@@ -2,11 +2,11 @@
 // chatted with right now, and the streaming request. The page only wires these to the UI.
 import { t } from './useLocale'
 import { profileLabel } from '~/utils/profile-label'
-import { newMessage, newId, streamChat, titleFrom, toRequestMessages, type ChatSession } from '~/utils/chat'
+import { isVideo, newMessage, newId, streamChat, titleFrom, toRequestMessages, type ChatSession } from '~/utils/chat'
 import { isTextModelId } from '~/utils/text-model'
 import { idbBackend, memoryBackend, withTombstones, type ChatBackend } from '~/utils/chat-db'
 
-export interface ChatModelOption { value: string, label: string, hasMmproj: boolean }
+export interface ChatModelOption { value: string, label: string, hasMmproj: boolean, external: boolean }
 
 export function useChat() {
   const { state } = useLive()
@@ -16,11 +16,11 @@ export function useChat() {
     m.instances.filter(i => i.state === 'ready').map(i => ({
       value: `${m.name}:${i.profile}`,
       label: m.profiles.length > 1 ? `${m.name} · ${profileLabel(i.profile)}` : m.name,
-      hasMmproj: m.hasMmproj,
+      hasMmproj: m.hasMmproj, external: false,
     }))))
   // Connected upstreams (decision 56): text models of the ones that are online, addressed as `<name>-<id>`.
   const external = computed<ChatModelOption[]>(() => (state.value?.connections ?? []).filter(c => c.up).flatMap(c =>
-    [...new Set([...c.models, ...c.manualModels])].filter(isTextModelId).map(id => ({ value: `${c.name}-${id}`, label: `${c.name}-${id}`, hasMmproj: false }))))
+    [...new Set([...c.models, ...c.manualModels])].filter(isTextModelId).map(id => ({ value: `${c.name}-${id}`, label: `${c.name}-${id}`, hasMmproj: false, external: true }))))
   const options = computed<ChatModelOption[]>(() => [...local.value, ...external.value])
   const selected = ref('')
   const option = computed(() => options.value.find(o => o.value === selected.value) ?? null)
@@ -126,7 +126,7 @@ export function useChat() {
   async function send(text: string, images: string[]) {
     if (busy.value || !selected.value || (!text.trim() && !images.length)) return
     const s = current.value ?? newSession()
-    if (!s.messages.length && !s.renamed) s.title = titleFrom(text, images.length ? t.chat.imageTitle : t.chat.newTitle)
+    if (!s.messages.length && !s.renamed) s.title = titleFrom(text, images.some(isVideo) ? t.chat.videoTitle : images.length ? t.chat.imageTitle : t.chat.newTitle)
     s.messages.push(newMessage('user', text.trim(), images))
     await run(s)
   }

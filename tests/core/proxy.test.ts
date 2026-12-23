@@ -921,3 +921,21 @@ describe('the text a /v1 error carries', () => {
     expect(records[0]!.status).toBe(502)
   })
 })
+
+test('video requires a local projector before scheduling, and reaches a vision model intact', async () => {
+  const { post, ups, records } = setup()
+  const messages = [{ role: 'user', content: [
+    { type: 'video_url', video_url: { url: 'data:video/mp4;base64,QUJD' } },
+    { type: 'input_video', input_video: { data: 'QQ==' } },
+  ] }]
+  const bad = await post('/v1/chat/completions', { model: 'Beta', messages })
+  expect(bad.status).toBe(400)
+  expect(await bad.json()).toMatchObject({ error: { code: 'video_without_mmproj' } })
+  expect(ups).toHaveLength(0)
+  const res = await post('/v1/chat/completions', { model: 'Alpha:RP', messages, stream: true })
+  await res.text()
+  expect(res.status).toBe(200)
+  expect(ups[0]!.requests[0]!.body.messages).toEqual(messages)
+  expect(records.at(-1)?.videos).toEqual({ count: 2, inlineBytes: 4, unknown: 0 })
+  expect(JSON.stringify(records)).not.toContain('QUJD')
+})

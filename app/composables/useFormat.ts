@@ -162,6 +162,14 @@ export function requestImagesText(i: RequestRecord['images']): string {
   return fmt(i.compressed ? t.logs.requests.images : t.logs.requests.imagesKept, vars)
 }
 
+export function requestMediaText(r: Pick<RequestRecord, 'images' | 'videos'>): string {
+  const images = requestImagesText(r.images)
+  const v = r.videos
+  if (!v) return images
+  const videos = fmt(t.logs.requests.videos, { count: v.count, size: v.unknown ? '–' : formatBytes(v.inlineBytes) })
+  return [images, videos].filter(Boolean).join(' · ')
+}
+
 export function requestParamsText(p: RequestRecord['params']): string {
   return Object.entries(p).map(([k, v]) => `${k}=${v}`).join(' ')
 }

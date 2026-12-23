@@ -149,7 +149,7 @@ const requestRows = computed<RequestRecord[]>(() => {
 const requestKey = (r: RequestRecord, i: number) => (inFile.value ? `${r.at}-${i}` : String(r.id))
 const requestText = (r: RequestRecord) => [
   formatClock(r.at), requestSourceText(r), r.modelName ?? '', r.profile ?? '', r.path, r.status, r.error ?? '',
-  requestTokensText(r), requestImagesText(r.images), requestParamsText(r.params),
+  requestTokensText(r), requestMediaText(r), requestParamsText(r.params),
 ].join(' ')
 
 const needle = computed(() => search.value.trim().toLowerCase())
@@ -316,7 +316,7 @@ function lineClass(text: string): string {
                 {{ requestTokensText(r) }}
               </td>
               <td class="!whitespace-normal">
-                {{ requestImagesText(r.images) }}
+                {{ requestMediaText(r) }}
               </td>
               <td class="!whitespace-normal break-all font-mono text-dimmed">
                 {{ requestParamsText(r.params) }}
