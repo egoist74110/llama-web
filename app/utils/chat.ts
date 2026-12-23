@@ -1,6 +1,7 @@
 // Pure helpers of the chat page: incremental SSE parsing, reading llama-server's stream chunks,
 // and a small Markdown renderer. The renderer escapes everything first, so model output can
 // never inject HTML; only the constructs below turn into tags.
+import type { ChatVideo } from './chat-video'
 
 export interface ChatStats { tokens: number | null, perSec: number | null }
 export interface ChatDelta { content: string, reasoning: string, done: boolean, stats: ChatStats | null, /** An error event of the stream (message, possibly empty). */ error?: string }
@@ -104,13 +105,15 @@ export function renderMarkdown(src: string): string {
 // ---------------------------------------------------------------------------------------
 // Conversation model, request building and streaming
 
+export type ChatAttachment = string | ChatVideo
+
 export interface ChatMessage {
   id: string
   role: 'user' | 'assistant'
   content: string
   reasoning: string
-  /** Images and videos as data URLs (user messages only). */
-  images: string[]
+  /** Older conversations have only data URLs. Keep the attachment order when mixing file references. */
+  images: ChatAttachment[]
   stats: ChatStats | null
   /** Shown instead of / after the text when the request failed or was cut off. */
   error: string | null
@@ -131,14 +134,15 @@ export interface ChatSession {
 
 // Leave headroom for base64 expansion and text in the 100 MiB JSON request.
 export const MAX_VIDEO_BYTES = 48 * 1024 * 1024
-export const isVideo = (url: string) => url.startsWith('data:video/')
+export const isVideo = (url: ChatAttachment) => typeof url !== 'string' || url.startsWith('data:video/')
 export const MAX_IMAGE_BYTES = 20 * 1024 * 1024
 export const MAX_SESSION_IMAGE_BYTES = 64 * 1024 * 1024
 
 export const newId = () => `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`
 
 /** Decoded size of a base64 data URL. */
-export function dataUrlBytes(url: string): number {
+export function dataUrlBytes(url: ChatAttachment): number {
+  if (typeof url !== 'string') return 0
   const i = url.indexOf(',')
   if (i < 0) return 0
   return Math.floor((url.length - i - 1) * 3 / 4) - (url.endsWith('==') ? 2 : url.endsWith('=') ? 1 : 0)
@@ -146,6 +150,9 @@ export function dataUrlBytes(url: string): number {
 
 export const sessionImageBytes = (s: Pick<ChatSession, 'messages'>) =>
   s.messages.reduce((n, m) => n + m.images.reduce((k, u) => k + dataUrlBytes(u), 0), 0)
+
+export const videoRefs = (messages: ChatMessage[]) =>
+  messages.flatMap(m => m.images.filter((u): u is ChatVideo => typeof u !== 'string'))
 
 /** Check the outgoing media budget, including prior turns. */
 export function imageLimit(bytes: number, used: number, video = false): 'single' | 'total' | null {
@@ -161,7 +168,7 @@ export function titleFrom(text: string, fallback: string): string {
   return line.length > 24 ? `${line.slice(0, 24)}…` : line
 }
 
-export function newMessage(role: ChatMessage['role'], content = '', images: string[] = []): ChatMessage {
+export function newMessage(role: ChatMessage['role'], content = '', images: ChatAttachment[] = []): ChatMessage {
   return { id: newId(), role, content, reasoning: '', images, stats: null, error: null, at: Date.now() }
 }
 
@@ -173,10 +180,13 @@ export function toRequestMessages(messages: ChatMessage[]): Array<{ role: string
       if (m.content) out.push({ role: 'assistant', content: m.content })
       continue
     }
+    if (!m.content && !m.images.length) continue
     out.push({
       role: 'user',
       content: m.images.length
-        ? [...(m.content ? [{ type: 'text', text: m.content }] : []), ...m.images.map(url => isVideo(url)
+        ? [...(m.content ? [{ type: 'text', text: m.content }] : []), ...m.images.map(url => typeof url !== 'string'
+            ? { type: 'video_file', video_file: { id: url.id } }
+            : isVideo(url)
             ? { type: 'video_url', video_url: { url } }
             : { type: 'image_url', image_url: { url } })]
         : m.content,

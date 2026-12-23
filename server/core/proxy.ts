@@ -8,10 +8,13 @@
 // - Streaming bodies are passed through chunk by chunk (pull-driven, no buffering).
 // - While a streaming request waits for a model load, `: loading` SSE comments keep the
 //   connection alive every heartbeat interval.
+import type { VideoLibrary } from './video-library'
+import { videoApi, videoFailure } from './video-analysis'
+import { videoContext, frameBudget } from './video-budget'
 import { convertVideos } from './video-frames'
 import { VideoSampleError, type sampleVideo } from './video-sampler'
 import { DEFAULT_VIDEO, type VideoPreprocess } from './video-quality'
-import type { ModelsDoc, Settings } from './config'
+import type { ModelsDoc, Profile, Settings } from './config'
 import { fmt, t } from './i18n'
 import { resolvePreprocessOptions, runPreprocess, type PreprocessResult } from './preprocess'
 import { sourceOf, summarizeImages, summarizeParams, summarizeVideos, UsageTap, type KnowledgeSummary, type RequestMeta, type RequestRecord, type WebSearchSummary } from './request-log'
@@ -115,6 +118,7 @@ export interface ProxyDeps {
   getSettings(): Settings
   maxBodyBytes?: number
   sampleVideo?: typeof sampleVideo
+  videos?: VideoLibrary
   /** Heartbeat interval in ms; defaults to settings.scheduler.heartbeatSec. */
   heartbeatMs?: number
   /** How long to wait for a stalled client to take the final error event (tests). */
@@ -376,33 +380,44 @@ export function createProxy(deps: ProxyDeps) {
   const enc = new TextEncoder()
   let requestSeq = 0
 
+  const analysisCalls = new WeakSet<Request>()
+  const videos = deps.videos && videoApi(deps.videos, {
+    forward: (req, meta) => {
+      analysisCalls.add(req)
+      return handleV1(req, meta)
+    },
+    context: model => {
+      if (externalOf(model)) return videoContext(deps.getSettings())
+      const route = resolveTarget(deps.getModels(), model, deps.scheduler.snapshot().models)
+      if (!route.ok) return routeErrorResponse(route)
+      if (!route.model.mmproj) return errorResponse(400, 'video_without_mmproj', fmt(t.api.videoWithoutMmproj, { model }))
+      return videoContext(deps.getSettings(), route.profile)
+    },
+    transcriber: model => !!externalOf(model),
+    error: errorResponse,
+  })
+
   // Run after image compression so JPEG frames are never compressed a second time.
   // Do this before acquiring a model lease or contacting the external service.
-  async function prepareVideos(req: Request, trace: RequestTrace, json: unknown, override?: VideoPreprocess['mode'] | 'inherit'): Promise<Response | null> {
+  async function prepareVideos(req: Request, trace: RequestTrace, json: unknown, meta?: RequestMeta, override?: VideoPreprocess['mode'] | 'inherit', profile?: Profile): Promise<Response | null> {
     if (!trace.videos) return null
     const global = deps.getSettings().preprocess.video ?? DEFAULT_VIDEO
     const mode = !override || override === 'inherit' ? global.mode : override
-    if (mode === 'native') return null
+    if (mode === 'native' && !trace.videos.files) return null
     const timeout = AbortSignal.timeout(90_000)
     const signal = AbortSignal.any([req.signal, timeout])
     try {
-      const result = await convertVideos(json, { mode, quality: global.quality }, signal, deps.sampleVideo)
+      const context = videoContext(deps.getSettings(), profile, req.headers.get('x-llama-web-video-context'))
+      const budget = frameBudget(json, global.quality, context)
+      const result = await convertVideos(json, { mode, quality: global.quality }, signal, deps.sampleVideo,
+        deps.videos ? (file, opts) => deps.videos!.read(file, meta, opts) : undefined, budget)
       signal.throwIfAborted()
       if (result.changed) trace.videos.frames = result.frames
       return null
     } catch (e) {
       // Child process output, file paths and request data must never appear in a response or event.
       if (req.signal.aborted) return errorResponse(499, 'cancelled', t.api.cancelled)
-      const code = timeout.aborted ? 'video_timeout' : e instanceof VideoSampleError ? e.code : null
-      switch (code) {
-        case 'video_invalid': return errorResponse(400, code, t.api.videoInvalid)
-        case 'video_too_large': return errorResponse(413, code, t.api.videoLimit)
-        case 'video_busy': return errorResponse(503, code, t.api.videoBusy)
-        case 'video_timeout': return errorResponse(504, code, t.api.videoTimeout)
-        case 'video_tools_missing': return errorResponse(503, code, t.api.videoTools)
-        case 'video_cancelled': return errorResponse(499, 'cancelled', t.api.cancelled)
-        default: return errorResponse(500, 'preprocess_failed', t.api.preprocessFailed)
-      }
+      return videoFailure(timeout.aborted ? new VideoSampleError('video_timeout') : e, errorResponse)
     }
   }
 
@@ -758,7 +773,7 @@ export function createProxy(deps: ProxyDeps) {
    */
   function applyWebSearch(req: Request, trace: RequestTrace, json: any, path: string, enabled: boolean, tool: ToolRun | null): { changed: boolean, tool: ToolRun | null } {
     const same = { changed: false, tool }
-    if (!enabled || !deps.webSearch?.enabled()) return same
+    if (analysisCalls.has(req) || !enabled || !deps.webSearch?.enabled()) return same
     if (req.method !== 'POST' || !CHAT_PATH.test(path) || !json || typeof json !== 'object' || Array.isArray(json) || !messagesOf(json)) return same
     if (hasWebTool(json)) return same
     const guide = deps.webSearch.guide()
@@ -1127,6 +1142,11 @@ export function createProxy(deps: ProxyDeps) {
 
   async function handleV1(req: Request, meta?: RequestMeta): Promise<Response> {
     const url = new URL(req.url)
+    // Capability IDs must never enter request paths in the logs.
+    if (videos && (url.pathname === '/v1/video-files' || url.pathname.startsWith('/v1/video-files/'))) {
+      try { return await videos(req, meta) }
+      catch { return errorResponse(500, 'video_file_io', t.api.videoFile.io) }
+    }
     // The knowledge base API answers before a request record is made: its calls are not model requests.
     if (deps.kbApi && (url.pathname === '/v1/mcp' || url.pathname === '/v1/kb' || url.pathname.startsWith('/v1/kb/'))) {
       try {
@@ -1212,7 +1232,7 @@ export function createProxy(deps: ProxyDeps) {
         deps.onEvent?.({ type: 'internal-error', target: { modelId: trace.modelId ?? '-', profile: '-' }, error: e })
         return errorResponse(500, 'preprocess_failed', t.api.preprocessFailed)
       }
-      const failure = await prepareVideos(req, trace, json, u.videoMode)
+      const failure = await prepareVideos(req, trace, json, meta, u.videoMode)
       if (failure) return failure
       json.model = ext.modelId
       body = enc.encode(JSON.stringify(json))
@@ -1403,7 +1423,7 @@ export function createProxy(deps: ProxyDeps) {
         const result = await runPreprocess(json, { options: resolvePreprocessOptions(deps.getSettings().preprocess, profile) })
         if (Object.keys(result.reports).length) deps.onEvent?.({ type: 'preprocess', target, result })
         trace.images = summarizeImages(result.reports.image)
-        const failure = await prepareVideos(req, trace, json, profile.preprocess?.videoMode)
+        const failure = await prepareVideos(req, trace, json, meta, profile.preprocess?.videoMode, profile)
         if (failure) return failure
         // A profile with thinking off is a hard rule: the request cannot switch it back on.
         const thinkingForced = effectiveReasoning(deps.getSettings(), profile) === 'off' && forceThinkingOff(json)

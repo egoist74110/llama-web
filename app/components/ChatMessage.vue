@@ -23,10 +23,16 @@ const speed = computed(() => {
     <div v-if="message.role === 'user'" class="flex max-w-[85%] flex-col gap-2 rounded-xl bg-[var(--lw-accent)] px-3.5 py-2.5 text-white">
       <div v-if="message.images.length" class="flex flex-wrap gap-2">
         <template v-for="(u, i) in message.images" :key="i">
-          <video v-if="isVideo(u)" :src="u" controls playsinline preload="metadata" :aria-label="t.chat.videoTitle" class="max-h-72 max-w-full rounded-lg" />
+          <div v-if="typeof u !== 'string'" class="flex min-w-0 items-center gap-2 rounded-lg bg-black/10 px-2 py-1 text-xs">
+            <UIcon name="i-lucide-file-video" class="size-4 shrink-0" />
+            <span class="truncate">{{ u.name }}</span>
+            <span class="shrink-0">{{ formatBytes(u.size) }} · {{ u.unavailable ? t.chat.files.missing : t.chat.files.stored }}</span>
+          </div>
+          <video v-else-if="isVideo(u)" :src="u" controls playsinline preload="metadata" :aria-label="t.chat.videoTitle" class="max-h-72 max-w-full rounded-lg" />
           <img v-else :src="u" :alt="M.image" class="max-h-40 max-w-full rounded-lg">
         </template>
       </div>
+      <p v-else-if="!message.content" class="text-xs">{{ t.chat.files.detached }}</p>
       <p v-if="message.content" class="m-0 whitespace-pre-wrap text-sm [overflow-wrap:anywhere]">
         {{ message.content }}
       </p>

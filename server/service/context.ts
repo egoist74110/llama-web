@@ -27,6 +27,7 @@ import { describeModels, LiveHub } from '../core/live'
 import { detectLanAddress, getLanAddress } from '../core/network'
 import { LoadProgress, trackWeightLoad } from '../core/load-progress'
 import { ModelOps } from '../core/model-ops'
+import { VideoLibrary, videoFileOptions } from '../core/video-library'
 import { createProxy, type Proxy, type ProxyEvent } from '../core/proxy'
 import { fetchPage } from '../core/web-search/fetch'
 import { createWebSearch, type WebSearch } from '../core/web-search/manager'
@@ -727,7 +728,10 @@ function createOwnedContext(dataDir: string, dataLock: DataLock, startupClose: A
   void kb.recover().catch(e => logError('knowledge base recovery failed:', (e as Error)?.message ?? e))
   // Gateway web search (decision 67): keys from secrets.json, the switch from settings.
   const webSearch = createWebSearch({ getKeys: () => secretsRef.get().searchKeys, getOrder: () => getSettings().webSearch.order })
+  const videos = new VideoLibrary(join(dataDir, 'video-tmp'), videoFileOptions(process.env))
+  startupClose.push(() => { void videos.close() })
   const proxy = createProxy({
+    videos,
     scheduler, getModels, getSettings, onEvent: logProxyEvent,
     onRequest: (r) => { logs.appendRequest(r); usage.record(r); live.onRequest(r) },
     speed,
@@ -893,6 +897,7 @@ function createOwnedContext(dataDir: string, dataLock: DataLock, startupClose: A
         networkProbe.abort()
         await cleanupDone
         publicEntry.close()
+        await videos.close()
         await tunnel.shutdown()
         await updater.stop()
         await secondary?.updater.stop()

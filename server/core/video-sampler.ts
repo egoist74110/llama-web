@@ -1,5 +1,5 @@
 import { spawn } from 'node:child_process'
-import { mkdtemp, open, rm, writeFile } from 'node:fs/promises'
+import { lstat, mkdtemp, open, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { killTree } from './runner'
@@ -12,6 +12,8 @@ export class VideoSampleError extends Error {
 const MiB = 1024 * 1024
 const MAX_PIXELS = 4096 * 2160
 const MAX_SECONDS = 7200
+const MAX_FILE_SECONDS = 24 * 3600
+const MAX_FILE_BYTES = 10 * 1024 * MiB
 const THUMB_BYTES = 16 * 16 * 3
 let active = 0
 
@@ -94,20 +96,36 @@ function pickFrames(scan: Buffer, budget: number) {
   return out
 }
 
-async function decode(path: string, format: string, maxFrames: number, edge: number, signal: AbortSignal) {
-  const input = [
+function decoderInput(format: string, segment?: { start: number, seconds: number }) {
+  return [
     '-v', 'error', '-max_alloc', String(64 * MiB), '-protocol_whitelist', 'fd', '-f', format,
-    '-max_streams', '16', '-threads', '1', '-max_pixels', String(MAX_PIXELS), '-i', 'fd:',
+    '-max_streams', '16', '-threads', '1', '-max_pixels', String(MAX_PIXELS),
+    ...(segment ? ['-ss', segment.start.toFixed(6), '-t', segment.seconds.toFixed(6)] : []),
+    '-i', 'fd:',
   ]
+}
+
+async function probe(path: string, format: string, signal: AbortSignal, durationLimit: number) {
   const info = await run('ffprobe', path, [
-    ...input, '-select_streams', 'V:0', '-show_entries', 'stream=width,height,duration:format=duration', '-of', 'json',
-  ], 8192, signal)
-  const metadata = JSON.parse(info.toString())
-  const video = metadata.streams?.[0]
+    ...decoderInput(format), '-show_entries',
+    'stream=codec_type,width,height,duration:stream_disposition=attached_pic,timed_thumbnails,still_image:format=duration',
+    '-of', 'json',
+  ], 16384, signal)
+  const metadata: {
+    streams?: Array<{ codec_type: string, width?: number, height?: number, duration?: string, disposition?: Record<string, number> }>
+    format?: { duration?: string }
+  } = JSON.parse(info.toString())
+  const streams = metadata.streams ?? []
+  const video = streams.find(s => s.codec_type === 'video' && !Object.values(s.disposition ?? {}).some(Boolean))
   const seconds = Number(video?.duration ?? metadata.format?.duration)
   if (!video?.width || !video.height || !Number.isFinite(seconds) || seconds <= 0) throw new VideoSampleError('video_invalid')
-  if (seconds > MAX_SECONDS || video.width * video.height > MAX_PIXELS) throw new VideoSampleError('video_too_large')
+  if (seconds > durationLimit || video.width * video.height > MAX_PIXELS) throw new VideoSampleError('video_too_large')
+  return { duration: seconds, width: video.width, height: video.height, hasAudio: streams.some(s => s.codec_type === 'audio') }
+}
 
+async function decode(path: string, format: string, maxFrames: number, edge: number, signal: AbortSignal,
+  offset: number, seconds: number, byteLimit: number) {
+  const input = decoderInput(format, { start: offset, seconds })
   // Use the same sample clock for both passes. Only thumbnails and the selected JPEGs
   // cross the process boundary. Decoder, filter and encoder threads are capped separately.
   const candidates = Math.max(8, 4 * maxFrames)
@@ -125,42 +143,144 @@ async function decode(path: string, format: string, maxFrames: number, edge: num
   const images = await run('ffmpeg', path, [
     ...common, '-vf', `${clock},select='${select}',${scale}`, '-frames:v', String(selected.length),
     '-c:v', 'mjpeg', '-q:v', '4', '-f', 'image2pipe', 'pipe:1',
-  ], 24 * MiB, signal)
+  ], byteLimit, signal)
   // The output is our MJPEG encoder's stream without input metadata. Entropy-coded
   // JPEG bytes are stuffed, so an unescaped FF D9 ends a frame.
   let start = 0
-  return selected.map(index => {
+  const frames = selected.map(index => {
     const end = images.indexOf(Buffer.from([0xff, 0xd9]), start)
     if (end < 0 || images[start] !== 0xff || images[start + 1] !== 0xd8) throw new VideoSampleError('video_invalid')
     const url = 'data:image/jpeg;base64,' + images.toString('base64', start, end + 2)
     start = end + 2
-    return { seconds: index / fps, url }
+    return { seconds: offset + index / fps, url }
   })
+  return { frames, used: images.length }
 }
 
-export async function sampleVideo(bytes: Uint8Array, options: { maxFrames: number, maxEdge: number, signal: AbortSignal }) {
-  const { maxFrames, maxEdge, signal } = options
+interface SamplingOptions { maxFrames: number, maxEdge: number, signal: AbortSignal }
+
+function checkSampling({ maxFrames, maxEdge, signal }: SamplingOptions) {
   if (signal.aborted) throw new VideoSampleError('video_cancelled')
   if (!Number.isInteger(maxFrames) || maxFrames < 1 || maxFrames > 128 ||
-      !Number.isInteger(maxEdge) || maxEdge < 64 || maxEdge > 1280 || bytes.length > 75 * MiB) throw new VideoSampleError('video_too_large')
-  const format = demuxer(bytes)
+      !Number.isInteger(maxEdge) || maxEdge < 64 || maxEdge > 1280) throw new VideoSampleError('video_too_large')
+}
+
+async function limited<T>(signal: AbortSignal, work: (stop: AbortSignal) => Promise<T>): Promise<T> {
+  if (signal.aborted) throw new VideoSampleError('video_cancelled')
   if (active >= 2) throw new VideoSampleError('video_busy')
   active++
   const timeout = AbortSignal.timeout(60_000)
   const stop = AbortSignal.any([signal, timeout])
-  let dir: string | undefined
   try {
-    dir = await mkdtemp(join(tmpdir(), 'llama-video-'))
-    const path = join(dir, 'input')
-    await writeFile(path, bytes, { flag: 'wx', mode: 0o600, signal: stop })
-    return await decode(path, format, maxFrames, maxEdge, stop)
+    const result = await work(stop)
+    stop.throwIfAborted()
+    return result
   } catch (error) {
     if (signal.aborted) throw new VideoSampleError('video_cancelled')
     if (timeout.aborted) throw new VideoSampleError('video_timeout')
     throw error instanceof VideoSampleError ? error : new VideoSampleError('video_invalid')
-  } finally {
+  } finally { active-- }
+}
+
+export async function sampleVideo(bytes: Uint8Array, options: SamplingOptions) {
+  checkSampling(options)
+  if (bytes.length > 75 * MiB) throw new VideoSampleError('video_too_large')
+  const format = demuxer(bytes)
+  return limited(options.signal, async stop => {
+    const dir = await mkdtemp(join(tmpdir(), 'llama-video-'))
     try {
-      if (dir) await rm(dir, { recursive: true, force: true, maxRetries: 3 })
-    } finally { active-- }
-  }
+      const path = join(dir, 'input')
+      await writeFile(path, bytes, { flag: 'wx', mode: 0o600, signal: stop })
+      const { duration } = await probe(path, format, stop, MAX_SECONDS)
+      return (await decode(path, format, options.maxFrames, options.maxEdge, stop, 0, duration, 24 * MiB)).frames
+    } finally {
+      await rm(dir, { recursive: true, force: true, maxRetries: 3 })
+    }
+  })
+}
+
+// Only accept paths leased by the file store. Never resolve a client-provided path here.
+async function fileFormat(path: string) {
+  const stat = await lstat(path)
+  if (!stat.isFile()) throw new VideoSampleError('video_invalid')
+  if (stat.size > MAX_FILE_BYTES) throw new VideoSampleError('video_too_large')
+  const file = await open(path, 'r')
+  try {
+    const header = Buffer.alloc(12)
+    const { bytesRead } = await file.read(header, 0, header.length, 0)
+    return demuxer(header.subarray(0, bytesRead))
+  } finally { await file.close() }
+}
+
+export async function probeVideoFile(path: string, signal: AbortSignal) {
+  return limited(signal, async stop => probe(path, await fileFormat(path), stop, MAX_FILE_SECONDS))
+}
+
+function checkRange(start: number, end: number) {
+  if (!Number.isFinite(start) || !Number.isFinite(end) || start < 0 || end <= start) throw new VideoSampleError('video_invalid')
+  if (end > MAX_FILE_SECONDS) throw new VideoSampleError('video_too_large')
+}
+
+export async function sampleVideoFile(path: string, options: SamplingOptions & { start?: number, end?: number }) {
+  checkSampling(options)
+  const { signal, maxFrames, maxEdge, start = 0 } = options
+  return limited(signal, async stop => {
+    const format = await fileFormat(path)
+    const { duration } = await probe(path, format, stop, MAX_FILE_SECONDS)
+    const end = options.end ?? duration
+    checkRange(start, end)
+    if (end > duration + 0.001) throw new VideoSampleError('video_invalid')
+    const length = end - start
+    // Analysis segments scan contiguous windows including the middle. An unrestricted
+    // preview of a long file seeks to sparse windows to bound decoded time.
+    const windows = Math.min(maxFrames, 8, Math.ceil(length / 60))
+    const full = length <= 60 || (options.end !== undefined && length <= 300)
+    const span = full ? length / windows : Math.min(10, length / windows)
+    const frames: Array<{ seconds: number, url: string }> = []
+    let remaining = 24 * MiB
+    for (let i = 0; i < windows; i++) {
+      const offset = start + (length - span) * (windows === 1 ? 0 : i / (windows - 1))
+      const budget = Math.ceil((maxFrames - frames.length) / (windows - i))
+      const batch = await decode(path, format, budget, maxEdge, stop, offset, span, remaining)
+      remaining -= batch.used
+      for (const frame of batch.frames) {
+        if (frame.url !== frames.at(-1)?.url && frame.seconds < end) frames.push(frame)
+      }
+    }
+    if (!frames.length) throw new VideoSampleError('video_invalid')
+    return frames
+  })
+}
+
+export async function extractAudio(path: string, options: { start: number, end: number, signal: AbortSignal }): Promise<Uint8Array> {
+  const { start, end, signal } = options
+  checkRange(start, end)
+  const seconds = end - start
+  if (seconds > 300) throw new VideoSampleError('video_too_large')
+  return limited(signal, async stop => {
+    const format = await fileFormat(path)
+    const pcm = await run('ffmpeg', path, [
+      ...decoderInput(format, { start, seconds }), '-nostdin', '-xerror', '-map', '0:a:0', '-map_metadata', '-1',
+      '-filter_threads', '1', '-threads', '1', '-t', seconds.toFixed(6), '-ac', '1', '-ar', '16000',
+      '-c:a', 'pcm_s16le', '-f', 's16le', 'pipe:1',
+    ], 300 * 32000, stop)
+    if (!pcm.length || pcm.length % 2) throw new VideoSampleError('video_invalid')
+    // A WAV muxer on a non-seekable pipe cannot patch the final lengths. Write
+    // a canonical PCM header so transcription services can validate the upload.
+    const wav = Buffer.alloc(44 + pcm.length)
+    wav.write('RIFF', 0)
+    wav.writeUInt32LE(36 + pcm.length, 4)
+    wav.write('WAVEfmt ', 8)
+    wav.writeUInt32LE(16, 16)
+    wav.writeUInt16LE(1, 20)
+    wav.writeUInt16LE(1, 22)
+    wav.writeUInt32LE(16000, 24)
+    wav.writeUInt32LE(32000, 28)
+    wav.writeUInt16LE(2, 32)
+    wav.writeUInt16LE(16, 34)
+    wav.write('data', 36)
+    wav.writeUInt32LE(pcm.length, 40)
+    pcm.copy(wav, 44)
+    return wav
+  })
 }

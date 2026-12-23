@@ -2,7 +2,8 @@
 // chatted with right now, and the streaming request. The page only wires these to the UI.
 import { t } from './useLocale'
 import { profileLabel } from '~/utils/profile-label'
-import { isVideo, newMessage, newId, streamChat, titleFrom, toRequestMessages, type ChatSession } from '~/utils/chat'
+import { isVideo, newMessage, newId, streamChat, titleFrom, toRequestMessages, videoRefs, type ChatSession, type ChatAttachment } from '~/utils/chat'
+import { checkVideos, deleteVideo } from '~/utils/chat-video'
 import { isTextModelId } from '~/utils/text-model'
 import { idbBackend, memoryBackend, withTombstones, type ChatBackend } from '~/utils/chat-db'
 
@@ -84,9 +85,19 @@ export function useChat() {
   }
   async function remove(id: string) {
     if (busy.value && id === currentId.value) stop()
+    const files = new Set(videoRefs(sessions.value.find(s => s.id === id)?.messages ?? []).map(f => f.id))
     sessions.value = sessions.value.filter(s => s.id !== id)
+    for (const other of sessions.value) for (const file of videoRefs(other.messages)) files.delete(file.id)
+    for (const file of files) void deleteVideo(fetch, file)
     if (currentId.value === id) currentId.value = sessions.value[0]?.id ?? null
     try { await backend.remove(id) } catch { persistent.value = false }
+  }
+
+  async function detachUnavailable() {
+    const s = current.value
+    if (!s || busy.value) return
+    for (const m of s.messages) m.images = m.images.filter(u => typeof u === 'string' || !u.unavailable)
+    await save(s)
   }
 
   // ---- sending ----
@@ -103,6 +114,15 @@ export function useChat() {
     abort = new AbortController()
     busy.value = true
     try {
+      const refs = videoRefs(history)
+      if (refs.length) {
+        try {
+          if (!await checkVideos(fetch, refs, abort.signal)) { reply.error = t.chat.files.expired; return }
+        } catch {
+          if (!abort.signal.aborted) reply.error = t.chat.files.checkFailed
+          return
+        }
+      }
       const r = await streamChat(
         fetch,
         { model: selected.value, messages: toRequestMessages(history) },
@@ -123,7 +143,7 @@ export function useChat() {
     }
   }
 
-  async function send(text: string, images: string[]) {
+  async function send(text: string, images: ChatAttachment[]) {
     if (busy.value || !selected.value || (!text.trim() && !images.length)) return
     const s = current.value ?? newSession()
     if (!s.messages.length && !s.renamed) s.title = titleFrom(text, images.some(isVideo) ? t.chat.videoTitle : images.length ? t.chat.imageTitle : t.chat.newTitle)
@@ -142,5 +162,5 @@ export function useChat() {
   function stop() { abort?.abort() }
   onBeforeUnmount(stop)
 
-  return { options, selected, option, loaded, persistent, sessions, currentId, current, busy, startNew, select, rename, remove, send, regenerate, stop }
+  return { options, selected, option, loaded, persistent, sessions, currentId, current, busy, startNew, select, rename, remove, detachUnavailable, send, regenerate, stop }
 }

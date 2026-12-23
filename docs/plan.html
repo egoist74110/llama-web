@@ -312,6 +312,7 @@ li.task .when{color:var(--ok);font-size:12px;white-space:nowrap}
     <tr><td>70</td><td>跟进 llama.cpp v0.6 – v1.0.0（用户 2026-11-19 确认做 A+B 两组）</td><td>起因：llama.cpp 2026-11-13 发布 v1.0.0（C API 开始语义化版本），上次系统适配停在 b11146（v0.5.0）。<b>规则</b>：① GGUF 认识新的张量 / 文件类型 NVFP4、Q1_0、Q2_0、F8_E4M3，大小与内存估算按真实块大小算。② KV 缓存类型加 <code>f8_e4m3</code>（每元素 1 字节；ggml 不把它算作量化类型，V 缓存用它不要求 Flash Attention）。③ 参数与缓存类型是否被支持，以<b>当前运行时自己的 <code>--help</code></b> 为准（不写死版本号）：最终参数里有它不认识的参数（如 v1.0.0 删除的 <code>--defrag-thold</code>）或不支持的缓存类型时，保存检查报错；读不到 help 时不判断。④ 内存估算识别 <code>--cpu-moe</code> / <code>--n-cpu-moe</code>（前 N 层的专家权重算在内存里）与 <code>--moe-cache-mib</code>（加到承担层的显卡上）；本轮不加表单字段，只认额外参数。⑤ 转发到 llama-server 与外部上游时不带浏览器的 <code>Origin</code> 和 <code>Sec-Fetch-*</code>（与官方 router 一致；否则开了 <code>--tools</code> / <code>--agent</code> / MCP 的 llama-server 会拒绝经网关的浏览器请求）。⑥ <code>/v1/audio/speech</code>（语音合成）走现有的按 <code>model</code> 通用转发，音频原样透传。⑦ 更新检查显示稳定版号（如「v1.0.0（b12359）」）；更新器仍按 <code>releases/latest</code> 的 <code>nightly-tag.txt</code> 取构建。⑧ 不做（C 组，暂缓）：<code>/v1/models</code> 模态字段、<code>--load-mode dio</code> 选项、PLE 外部分片、<code>/v1/realtime</code>（WebSocket）、内网图片 URL（llama-server 默认拒绝，保持默认）。实现：阶段 17（17-1）</td></tr>
     <tr><td>71</td><td>原生视频理解（2026-12-23）</td><td>补充决定 11、55、56。聊天使用 video_url，API 的 video_url / input_video 交给原后端。仅本地要求 mmproj，外部服务自行判断。浏览器本地保存，逐轮重发。单视频 48 MiB、单图 20 MiB、会话附件共 64 MiB，API 请求体仍限 100 MiB。原生模式下网关不主动下载、解码或记录视频内容。运行库支持时可补入抽帧参数，默认不改已有方案。</td></tr>
     <tr><td>72</td><td>视频优化（2026-12-23）</td><td>补充决定 71。默认仍原生，可选择超过 32 MiB 自动抽帧或内嵌视频一律抽帧，模型方案和外部上游可覆盖。只处理 chat/completions 内嵌视频，不主动拉取 URL。网关用 FFmpeg 和 FFprobe 生成带时间戳的 JPEG，不含音频，失败不改发原片。按请求共享 8/32/64/128 帧预算，最长边 512/768/1024/1280，默认均衡。临时文件用完清理，日志只增帧数。大文件及长视频功能分包实现。</td></tr>
+    <tr><td>73</td><td>上传与长视频（2026-12-23）</td><td>补充决定 71、72。/v1/video-files 按 8 MiB 分块上传，普通 2 GiB，仅真实回环非公网可选 10 GiB；按公网 key、回环或来源 IP 隔离，随机 ID，闲置 30 分钟失效。原 JSON 仍限 100 MiB，聊天单视频超过 48 MiB 或超内嵌预算改用文件引用。文件引用统一抽帧。普通聊天只做一次采样问答；显式 analyze 才做多次分段和汇总，最多 60 段、30 分钟；显式指定兼容的外部转写服务才传音频。Agent 通过本机命令读取，并不开放服务端路径读取。</td></tr>
   </table>
 </section>
 
@@ -1247,14 +1248,16 @@ ready ──进程意外退出──▶ crashed ──下一个请求──▶ l
     <li class="task" data-done="false"><span class="t">18-1 真机验收：聊天上传、拖放与播放，模型配置检测，短片画面顺序、追问及外部模型验证</span><span class="when"></span></li>
     <li class="task" data-done="true"><span class="t">18-2 可选抽帧兼容模式，场景筛选、去重、时间戳、配置覆盖、资源限制、取消和清理。Windows 合成视频及模拟上游验证。</span><span class="when">2026-12-23</span></li>
     <li class="task" data-done="false"><span class="t">18-2 桌面界面、macOS 和真实多图模型验收</span><span class="when"></span></li>
-    <li class="task" data-done="false"><span class="t">18-3 大文件流式上传、文件复用、进度、取消、调用方隔离与过期清理。默认上传 2 GB、本地处理 10 GB 为待压测目标，不提高 JSON 上限。</span><span class="when"></span></li>
-    <li class="task" data-done="false"><span class="t">18-4 长视频分段理解、上下文预算自适应、音频提取及转写</span><span class="when"></span></li>
+    <li class="task" data-done="true"><span class="t">18-3 分块上传、进度、取消、断点续传、调用方隔离、过期清理、文件和帧复用。Windows 回环实传 2 GiB 与 10 GiB 填充 MP4，核对落盘、解码与删除；浏览器 49 MiB 上传、发送、重新生成、删除。</span><span class="when">2026-12-23</span></li>
+    <li class="task" data-done="true"><span class="t">18-4 长视频分段、上下文预算估算、音轨提取与转写接口、汇总和本机 Agent 命令。真实 FFmpeg 与模拟模型接口验证。</span><span class="when">2026-12-23</span></li>
+    <li class="task" data-done="false"><span class="t">阶段 18 验收：真实多图模型、真实语音转写、长片内容准确率、macOS 和公网传输。</span><span class="when"></span></li>
   </ul>
 </section>
 
 <section id="changelog">
   <h2>变更记录</h2>
   <table>
+    <tr><td>2026-12-23</td><td>决定 73，用户授权 18-3 和 18-4 同会话并行完成。新增临时视频文件、分段分析和转写，以及本机 Agent 命令。</td></tr>
     <tr><td>2026-12-23</td><td>决定 72，18-2 支持网关抽帧，补充 18-3 和 18-4 规划。</td></tr>
     <tr><td>2026-12-23</td><td>决定 71，新增阶段 18。原生视频输入优先，网关抽帧留到 18-2。</td></tr>
     <tr><td>2026-11-19</td><td>17-1 完成（GPT 6.2 Sol 实现后端、Gemini 4 Hydrogen 实现前端，Opus 5.5 规格、审查并补了命令预览警告文案与侧边栏 / 运行库列表的稳定版号）：GGUF 新类型、<code>f8_e4m3</code> KV 缓存、按运行时 <code>--help</code> 检查参数与缓存类型（只在保存检查时，启动与准入不判断）、MoE 专家放内存的估算、转发去掉 <code>Origin</code> / <code>Sec-Fetch-*</code>、<code>/v1/audio/speech</code> 透传测试、更新检查显示「v1.0.0（b12359）」、<code>--version</code> 解析加固。真机一项等用户验证</td></tr>

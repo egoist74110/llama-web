@@ -40,7 +40,7 @@ export interface RequestRecord {
   promptTokens: number | null
   completionTokens: number | null
   images: ImageSummary | null
-  videos?: { count: number, inlineBytes: number, unknown: number, frames?: number }
+  videos?: { count: number, inlineBytes: number, unknown: number, files?: number, frames?: number }
   /** Allow-listed request parameters (reasoning, sampling, limits), plus `messages` / `tools` counts. */
   params: Record<string, string | number | boolean>
   /**
@@ -237,12 +237,14 @@ function lastNumber(text: string, key: string): number | null {
 export function summarizeVideos(body: unknown): RequestRecord['videos'] {
   const messages = (body as { messages?: unknown } | null)?.messages
   if (!Array.isArray(messages)) return
+  let files = 0
   let count = 0
   let inlineBytes = 0
   let unknown = 0
   for (const message of messages) {
     if (!Array.isArray(message?.content)) continue
     for (const part of message.content) {
+      if (part?.type === 'video_file') { count++; files++; unknown++; continue }
       if (part?.type !== 'video_url' && part?.type !== 'input_video') continue
       count++
       const media = part[part.type]
@@ -256,5 +258,5 @@ export function summarizeVideos(body: unknown): RequestRecord['videos'] {
       inlineBytes += data.length / 4 * 3 - padding
     }
   }
-  return count ? { count, inlineBytes, unknown } : undefined
+  return count ? { count, inlineBytes, unknown, ...(files ? { files } : {}) } : undefined
 }

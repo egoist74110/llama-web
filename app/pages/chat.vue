@@ -2,7 +2,7 @@
 // Chat page (decision 55): talks to the local /v1/chat/completions of a model that is already
 // running. It never starts a model; conversations live only in this browser.
 import { t } from '../composables/useLocale'
-import { sessionImageBytes } from '~/utils/chat'
+import { sessionImageBytes, videoRefs, type ChatAttachment } from '~/utils/chat'
 
 const c = useChat()
 const T = t.chat
@@ -23,9 +23,11 @@ const last = computed(() => c.current.value?.messages.at(-1))
 watch(() => [last.value?.content, last.value?.reasoning, c.current.value?.messages.length], () => toBottom())
 watch(() => c.currentId.value, () => { stick = true; toBottom(true) })
 
-const onSend = (text: string, images: string[]) => { stick = true; void c.send(text, images) }
+const onSend = (text: string, images: ChatAttachment[]) => { stick = true; void c.send(text, images) }
 const used = computed(() => (c.current.value ? sessionImageBytes(c.current.value) : 0))
 const messages = computed(() => c.current.value?.messages ?? [])
+const refs = computed(() => videoRefs(messages.value))
+const missing = computed(() => refs.value.some(f => f.unavailable))
 </script>
 
 <template>
@@ -74,15 +76,20 @@ const messages = computed(() => c.current.value?.messages ?? [])
             :key="m.id"
             :message="m"
             :streaming="c.busy.value && i === messages.length - 1"
-            :can-regenerate="i === messages.length - 1 && m.role === 'assistant'"
+            :can-regenerate="!missing && i === messages.length - 1 && m.role === 'assistant' && (!!messages[i-1]?.content || !!messages[i-1]?.images.length)"
             @regenerate="c.regenerate"
           />
+        </div>
+        <div v-if="missing" class="flex flex-wrap items-center gap-2 px-3 py-2 text-xs text-warning" role="alert">
+          {{ T.files.expired }}
+          <UButton size="xs" color="neutral" variant="outline" :disabled="c.busy.value" @click="c.detachUnavailable">{{ T.files.detach }}</UButton>
         </div>
         <ChatComposer
           :key="c.current.value?.id"
           :busy="c.busy.value"
           :external="!!c.option.value?.external"
-          :can-send="!!c.option.value"
+          :can-send="!!c.option.value && !missing"
+          :file-count="refs.length"
           :vision="!!(c.option.value?.hasMmproj || c.option.value?.external)"
           :used-bytes="used"
           @send="onSend"
