@@ -744,7 +744,7 @@ function createOwnedContext(dataDir: string, dataLock: DataLock, startupClose: A
     knowledge: { search: (ids, q, o) => kb.search(ids, q, o), tags: ids => kb.tags(ids), list: () => knowledgeRef.get().bases, allowedKbs: meta => kbAccessOf(meta, secretsRef.get()).allowed },
     // Decisions 65 ⑦ / 69 ⑦: REST (/v1/kb) and MCP (/v1/mcp) over the same operations.
     kbApi: createKbApi({ deps: { kb, bases: () => knowledgeRef.get().bases }, secrets: secretsRef.get }),
-    webSearch: { enabled: () => getSettings().webSearch.enabled, guide: () => ({ custom: getSettings().webSearch.guide, required: getSettings().webSearch.guideRequired }), offer: () => ({ backends: webSearch.available(), autoPaid: getSettings().webSearch.order !== 'free-only' }), search: (q, n, signal, only) => webSearch.search(q, n, signal, only), fetchPage: (url, maxChars, signal) => fetchPage(url, { maxChars, signal }) },
+    webSearch: { enabled: () => getSettings().webSearch.enabled, gatewayFirst: () => getSettings().webSearch.gatewayFirst, guide: () => ({ custom: getSettings().webSearch.guide, required: getSettings().webSearch.guideRequired }), offer: () => ({ backends: webSearch.available(), autoPaid: getSettings().webSearch.order !== 'free-only' }), search: (q, n, signal, only) => webSearch.search(q, n, signal, only), fetchPage: (url, maxChars, signal) => fetchPage(url, { maxChars, signal }) },
   })
   const publicEntry: PublicListener = new PublicListener((req, ip) => handlePublic(req, {
     authenticate: header => authenticate(secretsRef.get(), header),

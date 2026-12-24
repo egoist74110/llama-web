@@ -17,6 +17,7 @@ export interface WebSearchPatch {
   order?: SearchOrder
   /** The usage guide; '' = the built-in default. */
   guide?: string
+  gatewayFirst?: boolean
   guideRequired?: boolean
   /** A key replaces the saved one; '' removes it. */
   keys?: Partial<Record<KeyBackendId, string>>
@@ -28,6 +29,7 @@ export interface WebSearchView {
   /** The saved guide text ('' = default in use) and the default of the saved language, for the editor. */
   guide: string
   defaultGuide: string
+  gatewayFirst: boolean
   guideRequired: boolean
   backends: Array<{ id: BackendId, needsKey: boolean, hasKey: boolean, state: BackendState }>
 }
@@ -42,6 +44,10 @@ export function parseWebSearchPatch(body: unknown): WebSearchPatch {
   if (b.enabled !== undefined) {
     if (typeof b.enabled !== 'boolean') throw new WebSearchAdminError('bad-request')
     out.enabled = b.enabled
+  }
+  if (b.gatewayFirst !== undefined) {
+    if (typeof b.gatewayFirst !== 'boolean') throw new WebSearchAdminError('bad-request')
+    out.gatewayFirst = b.gatewayFirst
   }
   if (b.order !== undefined) {
     if (typeof b.order !== 'string' || !(SEARCH_ORDERS as readonly string[]).includes(b.order)) throw new WebSearchAdminError('bad-request')
@@ -80,9 +86,10 @@ export function applyKeys(secrets: { searchKeys: Record<string, string> }, keys:
   }
 }
 
-export function describeWebSearch(s: { enabled: boolean, order: SearchOrder, guide: string, guideRequired: boolean }, defaultGuide: string, searchKeys: Record<string, string>, status: ReadonlyArray<{ id: BackendId, state: BackendState }>): WebSearchView {
+export function describeWebSearch(s: { enabled: boolean, gatewayFirst: boolean, order: SearchOrder, guide: string, guideRequired: boolean }, defaultGuide: string, searchKeys: Record<string, string>, status: ReadonlyArray<{ id: BackendId, state: BackendState }>): WebSearchView {
   return {
     enabled: s.enabled,
+    gatewayFirst: s.gatewayFirst,
     order: s.order,
     guide: s.guide,
     defaultGuide,

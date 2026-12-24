@@ -2,6 +2,7 @@
 // migrations, and the proxy's tool loop (local model and external upstream; buffered and streaming). Fakes only.
 import { afterEach, describe, expect, test } from 'bun:test'
 import { defaultSettings, normalizeModels, normalizeSettings, SETTINGS_MIGRATIONS, SETTINGS_VERSION, type ModelsDoc } from '../../server/core/config'
+import { createToolHistory } from '../../server/core/kb/tool-history'
 import { setLocale, t } from '../../server/core/i18n'
 import { defaultSecrets, normalizeSecrets, SECRETS_MIGRATIONS, SECRETS_VERSION } from '../../server/core/keys'
 import { createProxy, type ProxyEvent } from '../../server/core/proxy'
@@ -321,6 +322,8 @@ describe('management patch', () => {
     expect(code({ order: 'paid-first' })).toBe('bad-request')
     expect(code({ guide: 5 })).toBe('bad-request')
     expect(code({ guide: 'x'.repeat(8001) })).toBe('bad-guide')
+    expect(parseWebSearchPatch({ gatewayFirst: true })).toEqual({ gatewayFirst: true })
+    expect(code({ gatewayFirst: 'false' })).toBe('bad-request')
     expect(code({ guideRequired: 'yes' })).toBe('bad-request')
     expect(code({ keys: { google: 'x' } })).toBe('bad-request')
     expect(code({ keys: { tavily: 5 } })).toBe('bad-key')
@@ -329,14 +332,14 @@ describe('management patch', () => {
   })
 
   test('the view says whether a key is saved and never contains it', () => {
-    const view = describeWebSearch({ enabled: true, order: 'free-first', guide: '', guideRequired: true }, 'DEFAULT GUIDE', { tavily: 'secret-value' }, [{ id: 'tavily', state: 'ready' }, { id: 'brave', state: 'no-key' }, { id: 'duckduckgo', state: 'ready' }])
+    const view = describeWebSearch({ gatewayFirst: true, enabled: true, order: 'free-first', guide: '', guideRequired: true }, 'DEFAULT GUIDE', { tavily: 'secret-value' }, [{ id: 'tavily', state: 'ready' }, { id: 'brave', state: 'no-key' }, { id: 'duckduckgo', state: 'ready' }])
     expect(view.backends).toEqual([
       { id: 'tavily', needsKey: true, hasKey: true, state: 'ready' },
       { id: 'brave', needsKey: true, hasKey: false, state: 'no-key' },
       { id: 'duckduckgo', needsKey: false, hasKey: false, state: 'ready' },
     ])
     expect(JSON.stringify(view)).not.toContain('secret-value')
-    expect(view).toMatchObject({ guide: '', defaultGuide: 'DEFAULT GUIDE', guideRequired: true })
+    expect(view).toMatchObject({ gatewayFirst: true, guide: '', defaultGuide: 'DEFAULT GUIDE', guideRequired: true })
   })
 })
 
@@ -345,7 +348,7 @@ describe('configuration migrations', () => {
     expect(SETTINGS_VERSION).toBe(14)
     expect(SETTINGS_MIGRATIONS[13]!({})).toEqual({ webSearch: { enabled: true, order: 'free-only', guide: '', guideRequired: true } })
     expect(SETTINGS_MIGRATIONS[13]!({ webSearch: { enabled: false } })).toEqual({ webSearch: { enabled: false, order: 'free-only', guide: '', guideRequired: true } })
-    expect(defaultSettings().webSearch).toEqual({ enabled: true, order: 'free-only', guide: '', guideRequired: true })
+    expect(defaultSettings().webSearch).toEqual({ gatewayFirst: false, enabled: true, order: 'free-only', guide: '', guideRequired: true })
     const doc = defaultSettings()
     ;(doc as any).webSearch = { enabled: 'x' }
     expect(normalizeSettings(doc).webSearch.enabled).toBe(true)
@@ -431,6 +434,7 @@ const OUTCOME: SearchOutcome = { backend: 'duckduckgo', hits: [{ title: 'Result 
 function setup(opts: {
   rounds: Round[]
   enabled?: boolean
+  gatewayFirst?: boolean
   upstreamSwitch?: boolean
   searchFails?: 'all' | 'other'
   withKnowledge?: boolean
@@ -471,6 +475,7 @@ function setup(opts: {
       list: () => [{ id: 'kb-aaaa1111', name: 'Manual' }],
     } } : {}),
     ...(opts.noWebDeps ? {} : { webSearch: {
+      gatewayFirst: () => opts.gatewayFirst === true,
       enabled: () => opts.enabled !== false,
       guide: () => ({ custom: opts.guide?.custom ?? '', required: opts.guide?.required === true }),
       offer: () => ({ backends: opts.backends ?? [{ id: 'duckduckgo', paid: false }, { id: 'bing', paid: false }, { id: 'tavily', paid: true }], autoPaid: opts.autoPaid === true }),
@@ -745,6 +750,46 @@ describe('usage guide', () => {
     expect(toolTexts(s.srv.seen[1].body)).toEqual([t.webPrompt.guideFirst])
   })
 
+  test('continuations require matching identity, history, model, knowledge binding and unexpired state', () => {
+    let now = 0
+    const history = createToolHistory(() => now)
+    const client = { id: 'b', name: 'web_fetch', arguments: '{}' }
+    const kb = { id: 'a', name: 'search_knowledge', arguments: '{"query":"q"}' }
+    const messages: any[] = [...chat().messages]
+    const lookup = (keyId = 'key1', model = 'm', binding = 'kb1') => history({ keyId }, model, messages, 'rules', binding)
+    lookup().remember(null, [client], [kb], true)
+    messages.push({ role: 'assistant', tool_calls: [{ id: 'b', function: { name: 'web_fetch', arguments: '{}' } }] })
+    expect(lookup().resume).toBeUndefined()
+    messages.push({ role: 'tool', tool_call_id: 'b', content: 'ok' })
+    expect(lookup()).toMatchObject({ read: true, resume: [kb] })
+    expect(lookup('key2')).toMatchObject({ read: false, resume: undefined })
+    expect(lookup('key1', 'other')).toMatchObject({ read: false, resume: undefined })
+    expect(lookup('key1', 'm', 'kb2').resume).toBeUndefined()
+    now = 30 * 60_000
+    expect(lookup()).toMatchObject({ read: false, resume: undefined })
+  })
+
+  for (const stream of [false, true]) test('guide follows visible history across requests, stream=' + stream, async () => {
+    const guide = { required: true, custom: 'version one' }
+    const s = setup({ guide, rounds: [
+      stream ? () => streamCall(GUIDE_TOOL_NAME, {}) : read,
+      stream ? () => streamAnswer('read it') : () => answer('read it'),
+      () => callOf(WEB_TOOL_NAME, { query: 'next' }), () => answer('done'),
+      () => callOf(WEB_TOOL_NAME, { query: 'other' }), () => answer('blocked'),
+      () => callOf(WEB_TOOL_NAME, { query: 'paid', backend: 'tavily' }), () => answer('blocked'),
+      () => callOf(WEB_TOOL_NAME, { query: 'modified' }), () => answer('blocked'),
+    ] })
+    await (await s.post(chat({ stream }))).text()
+    const next = chat({ messages: [...chat().messages, { role: 'assistant', content: 'read it' }, { role: 'user', content: 'more' }] })
+    await s.post(next)
+    await s.post(chat())
+    await s.post(next)
+    guide.custom = 'version two'
+    await s.post(next)
+    expect(s.queries).toEqual(['next'])
+    for (const i of [5, 7, 9]) expect(toolTexts(s.srv.seen[i].body)).toEqual([t.webPrompt.guideFirst])
+  })
+
   test('not required: the tools work without reading the guide', async () => {
     const s = setup({ rounds: [() => callOf(WEB_TOOL_NAME, { query: 'direct' }), () => answer('ok')] })
     await s.post(chat())
@@ -947,6 +992,30 @@ describe('external upstream', () => {
     expect(s.leases.released).toBe(0)
     await settled(s.records)
     expect(s.records[0]).toMatchObject({ modelId: expect.stringMatching(/^upstream:/), webSearch: { searches: 1 } })
+  })
+
+  test('gateway priority replaces duplicate client search definitions and executes a streamed upstream search', async () => {
+    const s = setup({ gatewayFirst: true, guide: { required: true }, rounds: [
+      () => streamCall(GUIDE_TOOL_NAME, {}),
+      () => streamCall(WEB_TOOL_NAME, { query: 'gateway' }),
+      () => streamAnswer('done'),
+    ] })
+    const keep = { type: 'function', function: { name: 'web_fetch', parameters: {} } }
+    const tools = [keep, { name: WEB_TOOL_NAME }, { type: 'function', function: { name: WEB_TOOL_NAME, parameters: {} } }]
+    const res = await s.post(chat({ model: 'Strata-qwen-x', stream: true, tools }))
+    expect(await res.text()).toContain('done')
+    expect(namesOf(s.srv.seen[0].body)).toEqual(['web_fetch', WEB_TOOL_NAME, FETCH_TOOL_NAME, GUIDE_TOOL_NAME])
+    expect(s.srv.seen[0].body.tools[0]).toEqual(keep)
+    expect(s.queries).toEqual(['gateway'])
+  })
+
+  test('gateway priority respects both switches', async () => {
+    for (const flags of [{ enabled: false }, { upstreamSwitch: false }]) {
+      const s = setup({ ...flags, gatewayFirst: true, rounds: [() => answer('plain')] })
+      const tools = [{ type: 'function', function: { name: WEB_TOOL_NAME, parameters: {} } }]
+      await s.post(chat({ model: 'Strata-qwen-x', tools }))
+      expect(s.srv.seen[0].body.tools).toEqual(tools)
+    }
   })
 
   test('its own switch off: nothing is added even though the global switch is on', async () => {

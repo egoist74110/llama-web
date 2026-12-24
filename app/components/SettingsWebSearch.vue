@@ -12,6 +12,7 @@ const saving = ref(false)
 const enabled = ref(true)
 const order = ref<'free-only' | 'free-first' | 'keyed-first'>('free-only')
 const guide = ref('')
+const gatewayFirst = ref(false)
 const guideRequired = ref(true)
 const orders = [{ label: s.orderFreeOnly, value: 'free-only' }, { label: s.orderFree, value: 'free-first' }, { label: s.orderKeyed, value: 'keyed-first' }]
 const keys = reactive<Record<string, string>>({ tavily: '', brave: '' })
@@ -28,6 +29,7 @@ function apply(v: WebSearchView) {
   order.value = v.order
   // The editor shows the text the model will read: the saved one, or the default while none is saved.
   guide.value = v.guide || v.defaultGuide
+  gatewayFirst.value = v.gatewayFirst
   guideRequired.value = v.guideRequired
   for (const id of Object.keys(keys)) { keys[id] = ''; clearing[id] = false }
 }
@@ -39,12 +41,12 @@ onMounted(load)
 
 const free = computed(() => view.value?.backends.filter(b => !b.needsKey) ?? [])
 const keyed = computed(() => view.value?.backends.filter(b => b.needsKey) ?? [])
-const dirty = computed(() => !!view.value && (enabled.value !== view.value.enabled || order.value !== view.value.order || guide.value !== (view.value.guide || view.value.defaultGuide) || guideRequired.value !== view.value.guideRequired || Object.keys(keys).some(id => keys[id]!.trim() || clearing[id])))
+const dirty = computed(() => !!view.value && (gatewayFirst.value !== view.value.gatewayFirst || enabled.value !== view.value.enabled || order.value !== view.value.order || guide.value !== (view.value.guide || view.value.defaultGuide) || guideRequired.value !== view.value.guideRequired || Object.keys(keys).some(id => keys[id]!.trim() || clearing[id])))
 
 async function save() {
   if (saving.value || !dirty.value) return
   saving.value = true
-  const patch: Record<string, unknown> = { enabled: enabled.value, order: order.value, guide: guide.value, guideRequired: guideRequired.value }
+  const patch: Record<string, unknown> = { gatewayFirst: gatewayFirst.value, enabled: enabled.value, order: order.value, guide: guide.value, guideRequired: guideRequired.value }
   const changed: Record<string, string> = {}
   for (const id of Object.keys(keys)) {
     if (clearing[id]) changed[id] = ''
@@ -78,6 +80,13 @@ const nameOf = (id: string) => (s.backend as Record<string, string>)[id] ?? id
           {{ s.enabled }}
         </p>
         <USwitch v-model="enabled" :aria-label="s.enabled" />
+      </div>
+      <div class="flex items-center justify-between gap-4 pb-3">
+        <div>
+          <p class="text-sm text-default">{{ s.gatewayFirstLabel }}</p>
+          <p class="mt-1 text-xs text-dimmed">{{ s.gatewayFirstHint }}</p>
+        </div>
+        <USwitch v-model="gatewayFirst" :aria-label="s.gatewayFirstLabel" />
       </div>
       <div class="flex flex-col gap-4 border-t border-default pt-3">
         <div>

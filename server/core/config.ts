@@ -115,6 +115,7 @@ export interface Settings {
     /** The usage guide the model reads through `web_search_guide`; '' = the built-in default of the saved language. */
     guide: string
     /** The model must read the guide before `web_search` / `fetch_url` do anything. */
+    gatewayFirst: boolean
     guideRequired: boolean
   }
   logs: { keepRunsPerModel: number, keepDays: number, usageKeepDays: number }
@@ -284,7 +285,7 @@ export function defaultSettings(platform?: PlatformInfo): Settings {
     },
     defaultsCpu: { ...DEFAULT_CPU_DEFAULTS },
     preprocess: { image: { enabled: true, maxEdge: 896, format: 'jpeg', quality: 90 }, video: { ...DEFAULT_VIDEO } },
-    webSearch: { enabled: true, order: 'free-only', guide: '', guideRequired: true },
+    webSearch: { enabled: true, order: 'free-only', guide: '', gatewayFirst: false, guideRequired: true },
     logs: { keepRunsPerModel: 20, keepDays: 14, usageKeepDays: 30 },
     gpu: { sampleSec: 2 },
     ui: { locale: DEFAULT_LOCALE },
@@ -423,6 +424,7 @@ export function normalizeSettings(doc: Settings): Settings {
   }
   out.preprocess.image = { ...def.preprocess.image, ...(isObj(doc.preprocess?.image) ? doc.preprocess.image : {}) }
   out.preprocess.video = normalizeVideoPreprocess(doc.preprocess?.video)
+  out.webSearch.gatewayFirst = out.webSearch.gatewayFirst === true
   if (typeof out.webSearch.enabled !== 'boolean') out.webSearch.enabled = true
   if (!SEARCH_ORDERS.includes(out.webSearch.order)) out.webSearch.order = 'free-only'
   if (typeof out.webSearch.guide !== 'string' || out.webSearch.guide.length > MAX_GUIDE) out.webSearch.guide = ''

@@ -29,11 +29,12 @@ import type { SpeedMeter } from './speed'
 import { SchedulerError, type Lease, type NoRoomDetail, type Scheduler, type Target } from './scheduler'
 import { clampTopK, resolveKnowledge, type KbRef, type KnowledgeBinding } from './kb/binding'
 import type { TagCount } from './kb/tags'
-import { addTool, formatHits, hasToolNamed, injectBlock, injectIntoSystem, MAX_TOOL_ROUNDS, messagesOf, queryOf, removeTool, TOOL_NAME, type HitText } from './kb/inject'
+import { addTool, formatHits, hasToolNamed, injectBlock, injectIntoSystem, MAX_TOOL_ROUNDS, messagesOf, queryOf, TOOL_NAME, type HitText } from './kb/inject'
 import { BACKENDS, type BackendId } from './web-search/backends'
 import { AllBackendsFailed, type BackendOption, type SearchOutcome } from './web-search/manager'
 import { fetchFailureText, parseFetchArguments, type Page } from './web-search/fetch'
-import { addWebTools, backendLabel, backendList, FETCH_TOOL_NAME, formatPage, formatWebResults, GUIDE_TOOL_NAME, guideText, hasWebTool, MAX_LIMIT_ROUNDS, MAX_WEB_ROUNDS, offerableBackends, parseWebArguments, removeWebTool, WEB_TOOL_NAME } from './web-search/tool'
+import { addWebTools, dropClientSearch, backendLabel, backendList, FETCH_TOOL_NAME, formatPage, formatWebResults, GUIDE_TOOL_NAME, guideText, hasWebTool, MAX_LIMIT_ROUNDS, MAX_WEB_ROUNDS, offerableBackends, parseWebArguments, WEB_TOOL_NAME } from './web-search/tool'
+import { createToolHistory } from './kb/tool-history'
 import { addUsage, allOurs, callsOfMessage, followUp, hasUsage, noUsage, parseSearchArguments, SseSplitter, StreamRound, stripCalls, type ToolCall, type Usage } from './kb/tool-loop'
 
 /** Request body limit for /v1 and /upstream (bytes). */
@@ -100,6 +101,7 @@ export interface KnowledgeDeps {
 
 /** What the proxy needs of the web search (decision 67); `createWebSearch` provides `search`, tests use a fake. */
 export interface WebSearchDeps {
+  gatewayFirst?(): boolean
   /** The global switch (settings); false = no request gets the tool. */
   enabled(): boolean
   /** The usage guide setting: the user's own text ('' = the default) and whether it must be read first. */
@@ -358,6 +360,8 @@ interface ToolRun {
   /** The guide must be read before the web tools work; `guideRead` flips when the model has read it in this request. */
   guideRequired?: boolean
   guideRead?: boolean
+  guideContent?: string
+  history?: ReturnType<ReturnType<typeof createToolHistory>>
   /** The round that read the guide does not count toward the cap (once). */
   freeRound?: boolean
   /** How many times a call of ours after the cap was answered with the limit text (then the turn is closed as text). */
@@ -380,6 +384,7 @@ export function createProxy(deps: ProxyDeps) {
   const enc = new TextEncoder()
   let requestSeq = 0
 
+  const history = createToolHistory()
   const analysisCalls = new WeakSet<Request>()
   const videos = deps.videos && videoApi(deps.videos, {
     forward: (req, meta) => {
@@ -760,33 +765,60 @@ export function createProxy(deps: ProxyDeps) {
     return [...(run.kb ? [TOOL_NAME] : []), ...(run.web ? run.webNames ?? [WEB_TOOL_NAME] : [])]
   }
 
-  /** Both gateway tools out of the body (the rounds are used up). */
-  function removeGatewayTools(json: any): void {
-    removeTool(json)
-    removeWebTool(json)
+  function removeGatewayTools(run: ToolRun): void {
+    const owned = toolNames(run)
+    if (!Array.isArray(run.json.tools)) return
+    run.json.tools = run.json.tools.filter((t: any) => !owned.includes(t?.function?.name ?? t?.name))
+    if (!run.json.tools.length) delete run.json.tools
+  }
+
+  function rememberTurn(run: ToolRun, calls: ToolCall[], content: string | null) {
+    const owned = toolNames(run)
+    const client = calls.filter(c => !owned.includes(c.name))
+    const kb = run.kb && usedRounds(run) < maxRounds(run) ? calls.filter(c => c.name === TOOL_NAME) : []
+    run.history?.remember(content, client, kb, !!run.guideRead)
+  }
+
+  async function resumeKnowledge(run: ToolRun, signal: AbortSignal) {
+    const calls = run.history?.resume
+    if (!run.kb || !calls?.length) return
+    const results = await runSearches(run, calls, signal)
+    run.summary.rounds++
+    run.json.messages.push(...followUp({ content: null }, calls, results))
   }
 
   /**
    * Add `web_search` (decision 67) when the switch that applies to this request is on, after the knowledge step: the tool
    * joins the run knowledge tool mode made, or starts a run of its own. Only POST /v1/chat/completions with a JSON object
-   * body that has messages; a client's own `web_search` wins and the request passes through.
+   * body that has messages; a client's own `web_search` wins by default.
    */
-  function applyWebSearch(req: Request, trace: RequestTrace, json: any, path: string, enabled: boolean, tool: ToolRun | null): { changed: boolean, tool: ToolRun | null } {
+  function applyWebSearch(req: Request, trace: RequestTrace, json: any, path: string, enabled: boolean, tool: ToolRun | null, meta?: RequestMeta): { changed: boolean, tool: ToolRun | null } {
     const same = { changed: false, tool }
-    if (analysisCalls.has(req) || !enabled || !deps.webSearch?.enabled()) return same
+    const active = !analysisCalls.has(req) && enabled && deps.webSearch?.enabled()
+    if (!active && !tool) return same
     if (req.method !== 'POST' || !CHAT_PATH.test(path) || !json || typeof json !== 'object' || Array.isArray(json) || !messagesOf(json)) return same
-    if (hasWebTool(json)) return same
-    const guide = deps.webSearch.guide()
+    const binding = tool?.kb ? JSON.stringify([tool.kbs, tool.tags, tool.topK, tool.minSimilarity]) : ''
+    const guide = active ? deps.webSearch?.guide() : undefined
+    const content = guide ? guideText(guide.custom) : ''
+    const turn = history(meta, [trace.modelId, json.model], json.messages, content, binding)
+    if (tool) tool.history = turn
+    if (!guide || !deps.webSearch) return same
+    if (hasWebTool(json)) {
+      if (!deps.webSearch.gatewayFirst?.()) return same
+      dropClientSearch(json)
+    }
     const offer = deps.webSearch.offer()
     const backends = offerableBackends(json, offer.backends)
-    const names = addWebTools(json, { needsGuide: guide.required, backends, autoPaid: offer.autoPaid })
+    const names = addWebTools(json, { needsGuide: guide.required && !turn.read, backends, autoPaid: offer.autoPaid })
     const web: WebSearchSummary = { searches: 0, fetches: 0, paid: 0, backends: [] }
     trace.webSearch = web
     const run: ToolRun = tool ?? { json, kb: false, kbs: [], topK: 0, tags: [], minSimilarity: null, available: [], summary: { mode: 'tool', kbs: [], hits: 0, rounds: 0 } }
     run.web = web
     run.webNames = names
     run.webBackends = backends
-    run.guideRequired = guide.required && names.includes(GUIDE_TOOL_NAME)
+    run.history = turn
+    run.guideContent = content
+    run.guideRequired = guide.required && !turn.read && names.includes(GUIDE_TOOL_NAME)
     return { changed: true, tool: run }
   }
 
@@ -795,9 +827,6 @@ export function createProxy(deps: ProxyDeps) {
 
   /** The cap: 3 for knowledge alone (decision 65 ⑪), more when the web tools are part of the request (decision 67). */
   const maxRounds = (run: ToolRun): number => (run.web ? MAX_WEB_ROUNDS : MAX_TOOL_ROUNDS)
-
-  /** Names of our web tools in this run: calls to them are never handed to the client, which would answer "unavailable tool". */
-  const webNamesOf = (run: ToolRun): string[] => (run.web ? run.webNames ?? [] : [])
 
   /** True when the model has to read the usage guide before this call may run. */
   const mustReadGuide = (run: ToolRun): boolean => !!run.guideRequired && !run.guideRead
@@ -848,7 +877,7 @@ export function createProxy(deps: ProxyDeps) {
     for (const call of calls) {
       if (call.name === GUIDE_TOOL_NAME) {
         run.guideRead = true
-        out.push(guideText(deps.webSearch!.guide().custom))
+        out.push(run.guideContent!)
         continue
       }
       if (call.name === WEB_TOOL_NAME || call.name === FETCH_TOOL_NAME) {
@@ -898,8 +927,9 @@ export function createProxy(deps: ProxyDeps) {
     }
     let prior: Usage = noUsage()
     try {
+      await resumeKnowledge(run, gone.signal)
       for (;;) {
-        if (usedRounds(run) >= maxRounds(run)) removeGatewayTools(json)
+        if (usedRounds(run) >= maxRounds(run)) removeGatewayTools(run)
         let res: Response
         let text: string
         try {
@@ -929,9 +959,9 @@ export function createProxy(deps: ProxyDeps) {
           json.messages.push(...followUp({ content: typeof message.content === 'string' ? message.content : null, extra: typeof message.reasoning_content === 'string' ? { reasoning_content: message.reasoning_content } : {} }, calls, results))
           continue
         }
-        // A call of our web tools never goes to the client. Past the cap the model is told so (twice at most) and has to answer;
+        // Gateway calls never go to the client. Past the cap the model is told so (twice at most) and has to answer;
         // otherwise (a turn that also has the client's own tools, or a model that ignores the limit) our calls are cut out.
-        const dropNames = webNamesOf(run)
+        const dropNames = toolNames(run)
         let stripped = false
         if (obj && calls.some(c => dropNames.includes(c.name))) {
           if (allOurs(calls, toolNames(run)) && (run.limitRounds ?? 0) < MAX_LIMIT_ROUNDS) {
@@ -944,6 +974,7 @@ export function createProxy(deps: ProxyDeps) {
           stripCalls(obj, dropNames, t.webPrompt.limitReached)
           stripped = true
         }
+        if (message) rememberTurn(run, calls, message.content)
         let out = text
         if (obj && hasUsage(prior)) {
           obj.usage = { ...(obj.usage && typeof obj.usage === 'object' ? obj.usage : {}), ...addUsage(prior, obj.usage) }
@@ -968,8 +999,8 @@ export function createProxy(deps: ProxyDeps) {
   /**
    * Streaming tool mode, after the lease is held: one SSE response for all rounds. Content / reasoning deltas go through at
    * once; tool-call events, the finish / usage events and `[DONE]` of a round are held until the round ends (StreamRound).
-   * A round whose calls are all `search_knowledge` is dropped and answered (searches, follow-up messages, next round into
-   * the same writer); any other round is flushed as it came and ends the stream. The lease is released exactly once, on
+   * Gateway-only rounds run internally. Mixed rounds return only client calls and defer knowledge until the client
+   * supplies its tool results. The lease is released exactly once, on
    * every path: normal end, upstream or search failure, client disconnect, model unloaded.
    */
   async function runToolStream(a: {
@@ -1014,9 +1045,11 @@ export function createProxy(deps: ProxyDeps) {
     }
     let prior: Usage = noUsage()
     let first = true
+    let visible = ''
     try {
+      await resumeKnowledge(run, gone.signal)
       for (;;) {
-        if (usedRounds(run) >= maxRounds(run)) removeGatewayTools(json)
+        if (usedRounds(run) >= maxRounds(run)) removeGatewayTools(run)
         let up: Awaited<ReturnType<typeof callUpstream>>
         try {
           up = await callUpstream({ lease, req: fakeReq, path: target.path, body: enc.encode(JSON.stringify(json)), headers: target.headers, url: target.url, failure: target.failure, secret: target.secret })
@@ -1052,7 +1085,7 @@ export function createProxy(deps: ProxyDeps) {
           }
           const reader = res.body.getReader()
           const splitter = new SseSplitter()
-          round = new StreamRound(run.summary.rounds > 0)
+          round = new StreamRound(run.summary.rounds > (run.history?.resume ? 1 : 0))
           for (;;) {
             const { done, value } = await reader.read()
             if (done) break
@@ -1063,6 +1096,7 @@ export function createProxy(deps: ProxyDeps) {
         } finally {
           cleanup()
         }
+        visible += round.content
         const calls = round.calls()
         if (usedRounds(run) < maxRounds(run) && allOurs(calls, toolNames(run))) {
           // Ours: what was held is dropped, the client never sees these calls.
@@ -1073,8 +1107,8 @@ export function createProxy(deps: ProxyDeps) {
           json.messages.push(...followUp({ content: round.content || null, extra: round.reasoning ? { reasoning_content: round.reasoning } : {} }, calls, results))
           continue
         }
-        // Same as in toolBuffered: our web calls are never flushed to the client.
-        const dropNames = webNamesOf(run)
+        // Same as in toolBuffered: only the client-owned calls leave the gateway.
+        const dropNames = toolNames(run)
         if (calls.some(c => dropNames.includes(c.name))) {
           if (allOurs(calls, toolNames(run)) && (run.limitRounds ?? 0) < MAX_LIMIT_ROUNDS) {
             prior = addUsage(prior, round.usage)
@@ -1086,6 +1120,7 @@ export function createProxy(deps: ProxyDeps) {
           }
           await emit(round.flushWithout(prior, dropNames, t.webPrompt.limitReached), gone.signal)
         } else await emit(round.flush(prior), gone.signal)
+        rememberTurn(run, calls, visible)
         // The request record reads the token counts from the last bytes sent; a round without a usage chunk of its own gets the sum.
         if (hasUsage(prior) && !round.usage) trace.tap.push(enc.encode(JSON.stringify({ usage: addUsage(prior, null) })))
         ok = true
@@ -1221,7 +1256,7 @@ export function createProxy(deps: ProxyDeps) {
       const kn = await applyKnowledge(req, trace, json, url.pathname, u.knowledge, meta)
       if ('error' in kn) return kn.error
       tool = kn.tool
-      const web = applyWebSearch(req, trace, json, url.pathname, u.webSearch !== false, tool)
+      const web = applyWebSearch(req, trace, json, url.pathname, u.webSearch !== false, tool, meta)
       tool = web.tool
       const global = deps.getSettings().preprocess
       const image = { ...global.image, ...(u.imageCompress === 'inherit' ? {} : { enabled: u.imageCompress === 'on' }) }
@@ -1417,7 +1452,7 @@ export function createProxy(deps: ProxyDeps) {
       if ('error' in kn) return kn.error
       tool = kn.tool
       // Gateway web search (decision 67): local models only follow the global switch.
-      const web = applyWebSearch(req, trace, json, path, true, tool)
+      const web = applyWebSearch(req, trace, json, path, true, tool, meta)
       tool = web.tool
       try {
         const result = await runPreprocess(json, { options: resolvePreprocessOptions(deps.getSettings().preprocess, profile) })

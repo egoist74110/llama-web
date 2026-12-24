@@ -510,6 +510,7 @@ describe('tool mode (buffered)', () => {
     expect(first.tool_choice).toBe('auto')
     const def = first.tools[1].function
     expect(def.description).toContain('Manual')
+    expect(def.description).toMatch(/收到客户端工具结果后|after the client returns/)
     expect(def.parameters.required).toEqual(['query'])
     expect(def.parameters.properties.top_k).toMatchObject({ type: 'integer', minimum: 1, maximum: 1000 })
 
@@ -561,10 +562,11 @@ describe('tool mode (buffered)', () => {
     expect(withClient.srv.seen[3].body.tools.map((x: any) => x.function.name)).toEqual(['client_tool'])
   })
 
-  test('a model that still calls the tool after the cap gets that turn passed to the client', async () => {
+  test('a late gateway call after the cap never leaks to the client', async () => {
     const s = setup({ rounds: [() => jsonCall('a'), () => jsonCall('b'), () => jsonCall('c'), () => jsonCall('d')], profile: tool })
     const body = await (await s.post(chat())).json() as any
-    expect(body.choices[0].message.tool_calls[0].function.name).toBe('search_knowledge')
+    expect(body.choices[0].message.tool_calls).toBeUndefined()
+    expect(body.choices[0].finish_reason).toBe('stop')
     expect(s.searches).toHaveLength(3)
     expect(s.leases[0]!.released).toBe(1)
   })
@@ -579,16 +581,23 @@ describe('tool mode (buffered)', () => {
     expect(s.searches).toHaveLength(0)
   })
 
-  test('a turn that mixes our call with a client tool goes to the client as it is', async () => {
+  test('a mixed turn defers knowledge until the client returns its matching result', async () => {
     const mixed = () => Response.json({ choices: [{ message: { role: 'assistant', content: null, tool_calls: [
       { id: 'a', type: 'function', function: { name: 'search_knowledge', arguments: '{"query":"q"}' } },
       { id: 'b', type: 'function', function: { name: 'client_tool', arguments: '{}' } },
     ] } }], usage: { prompt_tokens: 3, completion_tokens: 2, total_tokens: 5 } })
-    const s = setup({ rounds: [mixed], profile: tool })
+    const s = setup({ rounds: [mixed, () => jsonAnswer('ok')], profile: tool })
     const body = await (await s.post(chat({ tools: [{ type: 'function', function: { name: 'client_tool' } }] }))).json() as any
-    expect(body.choices[0].message.tool_calls.map((c: any) => c.id)).toEqual(['a', 'b'])
-    expect(s.srv.seen).toHaveLength(1)
+    expect(body.choices[0].message.tool_calls.map((c: any) => c.id)).toEqual(['b'])
     expect(s.searches).toHaveLength(0)
+    const reply = (id: string) => chat({ messages: [
+      ...chat().messages, body.choices[0].message, { role: 'tool', tool_call_id: id, content: 'client answer' },
+    ] })
+    await s.post(reply('other'))
+    expect(s.searches).toHaveLength(0)
+    await s.post(reply('b'))
+    expect(s.searches.map(x => x.q)).toEqual(['q'])
+    expect(s.srv.seen[2].body.messages.at(-1)).toMatchObject({ role: 'tool', tool_call_id: 'a' })
   })
 
   test('a plain answer (no tool call) comes back byte for byte; an upstream error status is relayed', async () => {
@@ -678,16 +687,31 @@ describe('tool mode (streaming)', () => {
     expect(s.leases[0]!.released).toBe(1)
   })
 
-  test('a mixed turn is flushed as it came: tool-call events, finish, usage, [DONE]', async () => {
+  test('a mixed stream returns only the client tool and resumes knowledge after the tool reply', async () => {
     const mixed = [
       chunk({ role: 'assistant', content: null }),
       chunk({ tool_calls: [{ index: 0, id: 'a', type: 'function', function: { name: 'search_knowledge', arguments: '{"query":"q"}' } }] }),
       chunk({ tool_calls: [{ index: 1, id: 'b', type: 'function', function: { name: 'client_tool', arguments: '{}' } }] }),
       finish('tool_calls'), usageChunk(4, 2), DONE,
     ]
-    const s = setup({ rounds: [() => sseResponse(mixed)], profile: tool })
+    const s = setup({ rounds: [() => sseResponse(mixed), () => sseResponse([chunk({ role: 'assistant' }), chunk({ content: 'ok' }), finish('stop'), DONE])], profile: tool })
     const text = await (await s.post(chat({ stream: true, tools: [{ type: 'function', function: { name: 'client_tool' } }] }))).text()
-    expect(text).toBe(mixed.join(''))
+    expect(text).not.toContain('search_knowledge')
+    expect(text).toContain('"index":0,"id":"b"')
+    expect(text).toContain('client_tool')
+    expect(text).toContain('[DONE]')
+    const messages = [...chat().messages,
+      { role: 'assistant', tool_calls: [{ id: 'b', type: 'function', function: { name: 'client_tool', arguments: '{}' } }] },
+      { role: 'tool', tool_call_id: 'b', content: 'result' }]
+    const resumed = await (await s.post(chat({ stream: true, messages }))).text()
+    expect(resumed).toContain('ok')
+    expect(s.searches.map(x => x.q)).toEqual(['q'])
+    expect(s.leases[0]!.released).toBe(1)
+  })
+
+  test('client-only streams do not run knowledge', async () => {
+    const s = setup({ rounds: [() => sseResponse([chunk({ content: 'hello' }), finish('stop'), DONE])], profile: tool })
+    await (await s.post(chat({ stream: true }))).text()
     expect(s.searches).toHaveLength(0)
     expect(s.leases[0]!.released).toBe(1)
   })

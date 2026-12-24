@@ -21,8 +21,13 @@ const MAX_SNIPPET = 500
 const nameOf = (tool: any): unknown => tool?.function?.name ?? tool?.name
 const hasNamed = (json: any, name: string): boolean => Array.isArray(json?.tools) && json.tools.some((x: unknown) => nameOf(x) === name)
 
-/** The client already defines its own `web_search`: ours stays out and the request is passed through. */
+/** The client already defines its own `web_search`. */
 export const hasWebTool = (json: any): boolean => hasNamed(json, WEB_TOOL_NAME)
+
+/** Replace only the search definition, retaining client-owned guide, fetch and unrelated tools. */
+export function dropClientSearch(json: any): void {
+  json.tools = json.tools.filter((tool: unknown) => nameOf(tool) !== WEB_TOOL_NAME)
+}
 
 /** With `needsGuide` the description sends the model to the usage guide first (the only sentence we add to it). */
 const withGuideHint = (text: string, needsGuide: boolean) => (needsGuide ? `${text}${t.webPrompt.useGuide}` : text)
