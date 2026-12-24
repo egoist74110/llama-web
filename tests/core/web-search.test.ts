@@ -9,9 +9,10 @@ import { createProxy, type ProxyEvent } from '../../server/core/proxy'
 import type { RequestRecord } from '../../server/core/request-log'
 import type { Lease, Target } from '../../server/core/scheduler'
 import { createUpstream, defaultUpstreams, normalizeUpstreams, UPSTREAMS_MIGRATIONS, UPSTREAMS_VERSION, updateUpstream, type UpstreamsDoc } from '../../server/core/upstreams'
-import { bingTarget, ddgTarget, parseBing, parseDuckDuckGo, SearchError } from '../../server/core/web-search/backends'
+import { parseYahoo, SearchError } from '../../server/core/web-search/backends'
 import { applyKeys, describeWebSearch, parseWebSearchPatch, WebSearchAdminError } from '../../server/core/web-search/admin'
-import { AllBackendsFailed, COOLDOWN_MS, createWebSearch, type BackendOption, type SearchOutcome } from '../../server/core/web-search/manager'
+import { relevantHits } from '../../server/core/web-search/relevance'
+import { AllBackendsFailed, CACHE_MS, type SearchAttempt, COOLDOWN_MS, createWebSearch, type BackendOption, type SearchOutcome } from '../../server/core/web-search/manager'
 import { fetchFailureText, fetchPage, htmlToText, PageFetchError, parseFetchArguments } from '../../server/core/web-search/fetch'
 import { addWebTools, backendLabel, FETCH_TOOL_NAME, fetchToolDefinition, formatPage, formatWebResults, GUIDE_TOOL_NAME, guideText, hasWebTool, MAX_WEB_ROUNDS, offerableBackends, parseWebArguments, removeWebTool, webToolDefinition, WEB_TOOL_NAME } from '../../server/core/web-search/tool'
 
@@ -23,42 +24,19 @@ afterEach(async () => { for (const c of closers.splice(0)) await c() })
 // ---------------------------------------------------------------------------------------
 // Parsing
 
-const DDG_HTML = `
-<div class="result"><h2 class="result__title"><a rel="nofollow" class="result__a" href="//duckduckgo.com/l/?uddg=https%3A%2F%2Fexample.com%2Fa%3Fx%3D1&amp;rut=abc">Example &amp; <b>One</b></a></h2>
-<a class="result__snippet" href="//duckduckgo.com/l/?uddg=https%3A%2F%2Fexample.com%2Fa">The <b>first</b> snippet.</a></div>
-<div class="result"><h2 class="result__title"><a class="result__a" href="https://example.org/b">Two</a></h2>
-<a class="result__snippet" href="x">Second snippet</a></div>
-<div class="result"><a class="result__a" href="javascript:alert(1)">Bad</a></div>`
+const YAHOO_HTML = `<div id="web"><ol>
+<li><a href="https://example.org/a?i=1&amp;j=2">Example &amp; <b>One</b></a><div>First <b>snippet</b></div></li>
+<li><a href="javascript:alert(1)">unsafe</a></li>
+<li><a href="https://example.net/two">Example Two</a><div>Second</div></li>
+</ol></div><li><a href="https://outside.example">outside</a></li>`
 
-const b64url = (s: string) => Buffer.from(s).toString('base64').replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '')
-const BING_HTML = `
-<ol><li class="b_algo"><h2><a href="https://example.com/one">One &amp; only</a></h2><div class="b_caption"><p>First <strong>snippet</strong></p></div></li>
-<li class="b_algo" data-id=""><h2><a href="https://www.bing.com/ck/a?!&amp;&amp;p=zzz&amp;u=a1${b64url('https://example.net/two')}&amp;ntb=1">Two</a></h2><p>Second</p></li>
-<li class="b_ans"><h2><a href="https://ignored.example">Not an algo block</a></h2></li></ol>`
-
-describe('result page parsing', () => {
-  test('DuckDuckGo: unwraps the redirect, strips tags and entities, drops non-http links', () => {
-    const hits = parseDuckDuckGo(DDG_HTML)
-    expect(hits).toEqual([
-      { title: 'Example & One', url: 'https://example.com/a?x=1', snippet: 'The first snippet.' },
-      { title: 'Two', url: 'https://example.org/b', snippet: 'Second snippet' },
-    ])
-    expect(ddgTarget('//duckduckgo.com/l/?uddg=https%3A%2F%2Fa.example%2F')).toBe('https://a.example/')
-    expect(ddgTarget('javascript:alert(1)')).toBeNull()
-  })
-
-  test('Bing: only b_algo blocks, tracking links are decoded', () => {
-    const hits = parseBing(BING_HTML)
-    expect(hits).toEqual([
-      { title: 'One & only', url: 'https://example.com/one', snippet: 'First snippet' },
-      { title: 'Two', url: 'https://example.net/two', snippet: 'Second' },
-    ])
-    expect(bingTarget('https://www.bing.com/ck/a?u=nothing')).toBeNull()
-    expect(bingTarget('https://example.com/x')).toBe('https://example.com/x')
-  })
+test('Yahoo Japan extracts organic results and rejects non-HTTP links', () => {
+  expect(parseYahoo(YAHOO_HTML)).toEqual([
+    { title: 'Example & One', url: 'https://example.org/a?i=1&j=2', snippet: 'First snippet' },
+    { title: 'Example Two', url: 'https://example.net/two', snippet: 'Second' },
+  ])
 })
 
-// ---------------------------------------------------------------------------------------
 // Order, fallback, health
 
 type Handler = (url: URL, init: RequestInit) => Response | Promise<Response>
@@ -78,33 +56,33 @@ function fakeNet(handlers: Partial<Record<string, Handler>>) {
 
 const tavilyOk: Handler = () => Response.json({ results: [{ title: 'T', url: 'https://t.example/', content: 'tavily text' }] })
 const braveOk: Handler = () => Response.json({ web: { results: [{ title: '<b>B</b>', url: 'https://b.example/', description: 'brave <b>text</b>' }] } })
-const ddgOk: Handler = () => new Response(DDG_HTML)
-const bingOk: Handler = () => new Response(BING_HTML)
+const yahooOk: Handler = () => new Response(YAHOO_HTML)
+const wikiOk: Handler = () => Response.json({ pages: [{ title: 'Example', key: 'Example', excerpt: 'Example text' }] })
 const fail = (status: number): Handler => () => new Response('x', { status })
 const never = new AbortController().signal
 
 describe('backend order and fallback', () => {
-  test('without keys the keyless backends answer, DuckDuckGo first; the first answer wins', async () => {
-    const net = fakeNet({ 'html.duckduckgo.com': ddgOk, 'www.bing.com': bingOk })
+  test('without keys the keyless backends answer, Yahoo! JAPAN first; the first answer wins', async () => {
+    const net = fakeNet({ 'search.yahoo.co.jp': yahooOk, 'en.wikipedia.org': wikiOk })
     const ws = createWebSearch({ getKeys: () => ({}), fetchImpl: net.fetchImpl })
-    const out = await ws.search('q', 5, never)
-    expect(out.backend).toBe('duckduckgo')
+    const out = await ws.search('example', 5, never)
+    expect(out.backend).toBe('yahoo')
     expect(out.hits).toHaveLength(2)
-    expect(net.calls).toEqual(['html.duckduckgo.com'])
+    expect(net.calls).toEqual(['search.yahoo.co.jp'])
   })
 
-  test('free-first (default): with keys saved the free backends still answer first and no paid call is made', async () => {
-    const net = fakeNet({ 'api.tavily.com': tavilyOk, 'api.search.brave.com': braveOk, 'html.duckduckgo.com': ddgOk })
-    const ws = createWebSearch({ getKeys: () => ({ tavily: 'tv-key', brave: 'br-key' }), fetchImpl: net.fetchImpl })
-    expect((await ws.search('q', 5, never)).backend).toBe('duckduckgo')
-    expect(net.calls).toEqual(['html.duckduckgo.com'])
+  test('free-first: with keys saved the free backends still answer first and no paid call is made', async () => {
+    const net = fakeNet({ 'api.tavily.com': tavilyOk, 'api.search.brave.com': braveOk, 'search.yahoo.co.jp': yahooOk })
+    const ws = createWebSearch({ getKeys: () => ({ tavily: 'tv-key', brave: 'br-key' }), getOrder: () => 'free-first', fetchImpl: net.fetchImpl })
+    expect((await ws.search('example', 5, never)).backend).toBe('yahoo')
+    expect(net.calls).toEqual(['search.yahoo.co.jp'])
   })
 
   test('free-first: the paid ones are only the fallback, after both free backends failed or found nothing', async () => {
-    const net = fakeNet({ 'html.duckduckgo.com': fail(503), 'www.bing.com': () => new Response('<html></html>'), 'api.tavily.com': tavilyOk, 'api.search.brave.com': braveOk })
-    const ws = createWebSearch({ getKeys: () => ({ tavily: 'tv-key', brave: 'br-key' }), fetchImpl: net.fetchImpl })
-    expect((await ws.search('q', 5, never)).backend).toBe('tavily')
-    expect(net.calls).toEqual(['html.duckduckgo.com', 'www.bing.com', 'api.tavily.com']) // Brave is not spent once Tavily answered
+    const net = fakeNet({ 'search.yahoo.co.jp': fail(503), 'en.wikipedia.org': () => Response.json({ pages: [] }), 'api.tavily.com': tavilyOk, 'api.search.brave.com': braveOk })
+    const ws = createWebSearch({ getKeys: () => ({ tavily: 'tv-key', brave: 'br-key' }), getOrder: () => 'free-first', fetchImpl: net.fetchImpl })
+    expect((await ws.search('example', 5, never)).backend).toBe('tavily')
+    expect(net.calls).toEqual(['search.yahoo.co.jp', 'en.wikipedia.org', 'api.tavily.com']) // Brave is not spent once Tavily answered
   })
 
   test('keyed-first: backends with a key go first (Tavily, then Brave), and the key is sent as the API wants it', async () => {
@@ -113,10 +91,10 @@ describe('backend order and fallback', () => {
     const net = fakeNet({
       'api.tavily.com': (_u, init) => { tavilyAuth = new Headers(init.headers).get('authorization') ?? ''; return Response.json({ results: [] }) },
       'api.search.brave.com': (_u, init) => { braveToken = new Headers(init.headers).get('x-subscription-token') ?? ''; return braveOk(_u, init) },
-      'html.duckduckgo.com': ddgOk,
+      'search.yahoo.co.jp': yahooOk,
     })
     const ws = createWebSearch({ getKeys: () => ({ tavily: 'tv-key', brave: 'br-key' }), getOrder: () => 'keyed-first', fetchImpl: net.fetchImpl })
-    const out = await ws.search('q', 3, never)
+    const out = await ws.search('example', 3, never)
     expect(out).toEqual({ backend: 'brave', hits: [{ title: 'B', url: 'https://b.example/', snippet: 'brave text' }] })
     expect(tavilyAuth).toBe('Bearer tv-key')
     expect(braveToken).toBe('br-key')
@@ -124,71 +102,71 @@ describe('backend order and fallback', () => {
   })
 
   test('a backend without its key is skipped; a failing one hands over to the next', async () => {
-    const net = fakeNet({ 'html.duckduckgo.com': fail(503), 'www.bing.com': bingOk })
+    const net = fakeNet({ 'search.yahoo.co.jp': fail(503), 'en.wikipedia.org': wikiOk })
     const ws = createWebSearch({ getKeys: () => ({}), fetchImpl: net.fetchImpl })
-    expect((await ws.search('q', 5, never)).backend).toBe('bing')
-    expect(net.calls).toEqual(['html.duckduckgo.com', 'www.bing.com'])
+    expect((await ws.search('example', 5, never)).backend).toBe('wikipedia')
+    expect(net.calls).toEqual(['search.yahoo.co.jp', 'en.wikipedia.org'])
   })
 
   test('a rejected key (401) blocks the backend until the key changes', async () => {
     let key = 'bad'
-    const net = fakeNet({ 'api.tavily.com': fail(401), 'html.duckduckgo.com': ddgOk })
+    const net = fakeNet({ 'api.tavily.com': fail(401), 'search.yahoo.co.jp': yahooOk })
     const ws = createWebSearch({ getKeys: () => ({ tavily: key }), getOrder: () => 'keyed-first', fetchImpl: net.fetchImpl })
-    expect((await ws.search('q', 5, never)).backend).toBe('duckduckgo')
+    expect((await ws.search('example', 5, never)).backend).toBe('yahoo')
     expect(ws.status().find(s => s.id === 'tavily')!.state).toBe('blocked')
     net.calls.length = 0
-    await ws.search('q', 5, never)
-    expect(net.calls).toEqual(['html.duckduckgo.com']) // not tried again
+    await ws.search('example', 5, never)
+    expect(net.calls).toEqual([]) // free hit from cache
     key = 'good'
     expect(ws.status().find(s => s.id === 'tavily')!.state).toBe('ready')
   })
 
   test('a transient failure (429) pauses the backend for a minute, then it is tried again', async () => {
     let at = 1_000
-    const net = fakeNet({ 'html.duckduckgo.com': fail(429), 'www.bing.com': bingOk })
+    const net = fakeNet({ 'search.yahoo.co.jp': fail(429), 'en.wikipedia.org': wikiOk })
     const ws = createWebSearch({ getKeys: () => ({}), fetchImpl: net.fetchImpl, now: () => at })
-    await ws.search('q', 5, never)
-    expect(ws.status().find(s => s.id === 'duckduckgo')!.state).toBe('cooldown')
+    await ws.search('example', 5, never)
+    expect(ws.status().find(s => s.id === 'yahoo')!.state).toBe('cooldown')
     net.calls.length = 0
-    await ws.search('q', 5, never)
-    expect(net.calls).toEqual(['www.bing.com'])
+    await ws.search('example', 5, never)
+    expect(net.calls).toEqual([])
     at += COOLDOWN_MS + 1
     net.calls.length = 0
-    await ws.search('q', 5, never)
-    expect(net.calls[0]).toBe('html.duckduckgo.com')
+    await ws.search('example', 4, never) // new cache key, so health is checked again
+    expect(net.calls[0]).toBe('search.yahoo.co.jp')
   })
 
   test('an empty answer is no failure; a backend that answers nothing anywhere ends in AllBackendsFailed', async () => {
-    const net = fakeNet({ 'html.duckduckgo.com': () => new Response('<html>no results</html>'), 'www.bing.com': () => new Response('<html></html>') })
+    const net = fakeNet({ 'search.yahoo.co.jp': () => new Response('<div id="web"><ol></ol></div>'), 'en.wikipedia.org': () => Response.json({ pages: [] }) })
     const ws = createWebSearch({ getKeys: () => ({}), fetchImpl: net.fetchImpl })
-    await expect(ws.search('q', 5, never)).rejects.toBeInstanceOf(AllBackendsFailed)
+    await expect(ws.search('example', 5, never)).rejects.toBeInstanceOf(AllBackendsFailed)
     expect(ws.status().every(s => s.state === 'ready' || s.state === 'no-key')).toBe(true)
   })
 
-  test('a DuckDuckGo bot-check page is a pause, not an empty answer', async () => {
-    const net = fakeNet({ 'html.duckduckgo.com': () => new Response('<html>anomaly-modal challenge</html>'), 'www.bing.com': bingOk })
+  test('a Yahoo! JAPAN bot-check page is a pause, not an empty answer', async () => {
+    const net = fakeNet({ 'search.yahoo.co.jp': () => new Response('<html>captcha</html>'), 'en.wikipedia.org': wikiOk })
     const ws = createWebSearch({ getKeys: () => ({}), fetchImpl: net.fetchImpl })
-    expect((await ws.search('q', 5, never)).backend).toBe('bing')
-    expect(ws.status().find(s => s.id === 'duckduckgo')!.state).toBe('cooldown')
+    expect((await ws.search('example', 5, never)).backend).toBe('wikipedia')
+    expect(ws.status().find(s => s.id === 'yahoo')!.state).toBe('cooldown')
   })
 
   test('the caller leaving stops the search and rethrows (no state is recorded)', async () => {
     const ac = new AbortController()
-    const net = fakeNet({ 'html.duckduckgo.com': (_u, init) => new Promise<Response>((_res, rej) => init.signal!.addEventListener('abort', () => rej(new Error('aborted')))) })
+    const net = fakeNet({ 'search.yahoo.co.jp': (_u, init) => new Promise<Response>((_res, rej) => init.signal!.addEventListener('abort', () => rej(new Error('aborted')))) })
     const ws = createWebSearch({ getKeys: () => ({}), fetchImpl: net.fetchImpl })
-    const p = ws.search('q', 5, ac.signal)
+    const p = ws.search('example', 5, ac.signal)
     setTimeout(() => ac.abort(new Error('client gone')), 10)
     await expect(p).rejects.toThrow('client gone')
-    expect(ws.status().find(s => s.id === 'duckduckgo')!.state).toBe('ready')
+    expect(ws.status().find(s => s.id === 'yahoo')!.state).toBe('ready')
   })
 
   test('a slow backend times out and hands over', async () => {
     const net = fakeNet({
-      'html.duckduckgo.com': (_u, init) => new Promise<Response>((_res, rej) => init.signal!.addEventListener('abort', () => rej(new Error('x')))),
-      'www.bing.com': bingOk,
+      'search.yahoo.co.jp': (_u, init) => new Promise<Response>((_res, rej) => init.signal!.addEventListener('abort', () => rej(new Error('x')))),
+      'en.wikipedia.org': wikiOk,
     })
     const ws = createWebSearch({ getKeys: () => ({}), fetchImpl: net.fetchImpl, timeoutMs: 30 })
-    expect((await ws.search('q', 5, never)).backend).toBe('bing')
+    expect((await ws.search('example', 5, never)).backend).toBe('wikipedia')
   })
 
   test('SearchError kinds are what the manager reads', () => {
@@ -203,39 +181,88 @@ describe('free only, naming a backend, what is available', () => {
   const keys = { tavily: 'tv-key', brave: 'br-key' }
 
   test('free-only (the default setting): the gateway never uses a paid backend by itself, even when every free one failed', async () => {
-    const net = fakeNet({ 'html.duckduckgo.com': fail(503), 'www.bing.com': fail(503), 'api.tavily.com': tavilyOk, 'api.search.brave.com': braveOk })
+    const net = fakeNet({ 'search.yahoo.co.jp': fail(503), 'en.wikipedia.org': fail(503), 'api.tavily.com': tavilyOk, 'api.search.brave.com': braveOk })
     const ws = createWebSearch({ getKeys: () => keys, getOrder: () => 'free-only', fetchImpl: net.fetchImpl })
-    await expect(ws.search('q', 5, never)).rejects.toBeInstanceOf(AllBackendsFailed)
-    expect(net.calls).toEqual(['html.duckduckgo.com', 'www.bing.com'])
+    await expect(ws.search('example', 5, never)).rejects.toBeInstanceOf(AllBackendsFailed)
+    expect(net.calls).toEqual(['search.yahoo.co.jp', 'en.wikipedia.org'])
   })
 
-  test('naming a backend uses that one only, whatever the order setting is', async () => {
-    const net = fakeNet({ 'html.duckduckgo.com': ddgOk, 'api.tavily.com': tavilyOk })
+  test('free-only blocks even a named paid backend with a saved key', async () => {
+    const net = fakeNet({ 'api.tavily.com': tavilyOk })
     const ws = createWebSearch({ getKeys: () => keys, getOrder: () => 'free-only', fetchImpl: net.fetchImpl })
-    expect((await ws.search('q', 5, never, 'tavily')).backend).toBe('tavily')
+    expect(ws.available().map(b => b.id)).toEqual(['yahoo', 'wikipedia'])
+    await expect(ws.search('example', 5, never, 'tavily')).rejects.toBeInstanceOf(AllBackendsFailed)
+    expect(net.calls).toEqual([])
+  })
+
+  test('only successful free results are cached by query, count and backend; expired entries refresh', async () => {
+    let at = 0
+    const net = fakeNet({ 'search.yahoo.co.jp': yahooOk, 'en.wikipedia.org': wikiOk })
+    const ws = createWebSearch({ getKeys: () => ({}), fetchImpl: net.fetchImpl, now: () => at })
+    const attempts: SearchAttempt[] = []
+    for (const q of ['example', ' example ']) await ws.search(q, 5, never, undefined, x => attempts.push(x))
+    expect(attempts.map(x => x.result)).toEqual(['ok', 'cache'])
+    await ws.search('example', 5, never, 'wikipedia')
+    await ws.search('example', 1, never)
+    at += CACHE_MS
+    await ws.search('example', 5, never)
+    expect(net.calls).toEqual(['search.yahoo.co.jp', 'en.wikipedia.org', 'search.yahoo.co.jp', 'search.yahoo.co.jp'])
+  })
+
+  test('unrelated results fall through; log codes omit queries, raw errors and credentials', async () => {
+    const net = fakeNet({ 'search.yahoo.co.jp': yahooOk, 'en.wikipedia.org': () => Response.json({ pages: [{ title: 'Python', key: 'Python', excerpt: 'Python documentation' }] }) })
+    const ws = createWebSearch({ getKeys: () => keys, fetchImpl: net.fetchImpl })
+    const attempts: SearchAttempt[] = []
+    const out = await ws.search('Python documentation', 5, never, undefined, x => attempts.push(x))
+    expect(out.backend).toBe('wikipedia')
+    await ws.search('Python documentation', 5, never)
+    expect(net.calls).toEqual(['search.yahoo.co.jp', 'en.wikipedia.org'])
+    expect(attempts).toEqual([{ backend: 'yahoo', result: 'irrelevant' }, { backend: 'wikipedia', result: 'ok' }])
+    expect(relevantHits('Python 官方文档', [{ title: 'KENZO ESTATE', snippet: '官方网站', url: 'https://wine.example/' }])).toEqual([])
+    expect(relevantHits('中国国家图书馆 官网', [{ title: '中国国家图书馆', snippet: '', url: 'https://www.nlc.cn' }])).toHaveLength(1)
+  })
+
+  test('rate limit, challenge, timeout, empty response and cooldown are distinguished', async () => {
+    for (const [handler, reason] of [
+      [fail(429), 'rate-limit'], [() => new Response('captcha'), 'challenge'],
+      [(_url, init) => new Promise<Response>((_resolve, reject) => init.signal!.addEventListener('abort', () => reject(new Error('private')))), 'timeout'],
+    ] as [Handler, string][]) {
+      const net = fakeNet({ 'search.yahoo.co.jp': handler, 'en.wikipedia.org': () => Response.json({ pages: [] }) })
+      const ws = createWebSearch({ getKeys: () => keys, fetchImpl: net.fetchImpl, timeoutMs: 30 })
+      const attempts: SearchAttempt[] = []
+      for (let i = 0; i < 2; i++) await expect(ws.search('private', 5, never, undefined, a => attempts.push(a))).rejects.toBeInstanceOf(AllBackendsFailed)
+      expect(attempts.map(a => a.result)).toEqual([reason, 'empty', 'cooldown', 'empty'])
+      expect(JSON.stringify(attempts)).not.toContain('private')
+    }
+  })
+
+  test('naming a backend uses that one only, when paid search is allowed', async () => {
+    const net = fakeNet({ 'search.yahoo.co.jp': yahooOk, 'api.tavily.com': tavilyOk })
+    const ws = createWebSearch({ getKeys: () => keys, getOrder: () => 'free-first', fetchImpl: net.fetchImpl })
+    expect((await ws.search('example', 5, never, 'tavily')).backend).toBe('tavily')
     expect(net.calls).toEqual(['api.tavily.com'])
   })
 
   test('a named backend that fails, has no key or is blocked ends in AllBackendsFailed and nothing else is tried', async () => {
-    const net = fakeNet({ 'api.tavily.com': fail(401), 'html.duckduckgo.com': ddgOk })
-    const ws = createWebSearch({ getKeys: () => ({ tavily: 'bad' }), fetchImpl: net.fetchImpl })
-    await expect(ws.search('q', 5, never, 'tavily')).rejects.toBeInstanceOf(AllBackendsFailed)
-    await expect(ws.search('q', 5, never, 'tavily')).rejects.toBeInstanceOf(AllBackendsFailed) // blocked now: not asked again
-    await expect(ws.search('q', 5, never, 'brave')).rejects.toBeInstanceOf(AllBackendsFailed) // no key
+    const net = fakeNet({ 'api.tavily.com': fail(401), 'search.yahoo.co.jp': yahooOk })
+    const ws = createWebSearch({ getKeys: () => ({ tavily: 'bad' }), getOrder: () => 'free-first', fetchImpl: net.fetchImpl })
+    await expect(ws.search('example', 5, never, 'tavily')).rejects.toBeInstanceOf(AllBackendsFailed)
+    await expect(ws.search('example', 5, never, 'tavily')).rejects.toBeInstanceOf(AllBackendsFailed) // blocked now: not asked again
+    await expect(ws.search('example', 5, never, 'brave')).rejects.toBeInstanceOf(AllBackendsFailed) // no key
     expect(net.calls).toEqual(['api.tavily.com'])
   })
 
   test('available(): the backends that can answer now, free ones first, each marked paid or not', () => {
-    const ws = createWebSearch({ getKeys: () => ({ tavily: 'tv' }), fetchImpl: fakeNet({}).fetchImpl })
-    expect(ws.available()).toEqual([{ id: 'duckduckgo', paid: false }, { id: 'bing', paid: false }, { id: 'tavily', paid: true }])
+    const ws = createWebSearch({ getKeys: () => ({ tavily: 'tv' }), getOrder: () => 'free-first', fetchImpl: fakeNet({}).fetchImpl })
+    expect(ws.available()).toEqual([{ id: 'yahoo', paid: false }, { id: 'wikipedia', paid: false }, { id: 'tavily', paid: true }])
     expect(createWebSearch({ getKeys: () => ({}), fetchImpl: fakeNet({}).fetchImpl }).available().every(b => !b.paid)).toBe(true)
   })
 
   test('available() leaves out a backend that is blocked or cooling down', async () => {
-    const net = fakeNet({ 'html.duckduckgo.com': fail(429), 'www.bing.com': bingOk, 'api.tavily.com': fail(401) })
+    const net = fakeNet({ 'search.yahoo.co.jp': fail(429), 'en.wikipedia.org': wikiOk, 'api.tavily.com': fail(401) })
     const ws = createWebSearch({ getKeys: () => ({ tavily: 'bad' }), getOrder: () => 'keyed-first', fetchImpl: net.fetchImpl })
-    await ws.search('q', 5, never)
-    expect(ws.available().map(b => b.id)).toEqual(['bing'])
+    await ws.search('example', 5, never)
+    expect(ws.available().map(b => b.id)).toEqual(['wikipedia'])
   })
 })
 
@@ -264,21 +291,21 @@ describe('the tool', () => {
   })
 
   test('the description lists the backends that can be named, each marked free or paid; the parameter is an enum of them', () => {
-    const backends: BackendOption[] = [{ id: 'duckduckgo', paid: false }, { id: 'tavily', paid: true }]
+    const backends: BackendOption[] = [{ id: 'yahoo', paid: false }, { id: 'tavily', paid: true }]
     const d = webToolDefinition({ backends }).function
-    expect(d.description).toContain('可用后端：DuckDuckGo（免费）、Tavily（付费）')
+    expect(d.description).toContain('可用后端：Yahoo! JAPAN（免费）、Tavily（付费）')
     expect(d.description).toContain(t.webPrompt.autoFree)
-    expect((d.parameters.properties as any).backend).toMatchObject({ type: 'string', enum: ['duckduckgo', 'tavily'], description: t.webPrompt.toolBackendPaid })
+    expect((d.parameters.properties as any).backend).toMatchObject({ type: 'string', enum: ['yahoo', 'tavily'], description: t.webPrompt.toolBackendPaid })
     expect(webToolDefinition({ backends, autoPaid: true }).function.description).toContain(t.webPrompt.autoMixed)
-    expect((webToolDefinition({ backends: [{ id: 'bing', paid: false }] }).function.parameters.properties as any).backend.description).toBe(t.webPrompt.toolBackend)
+    expect((webToolDefinition({ backends: [{ id: 'wikipedia', paid: false }] }).function.parameters.properties as any).backend.description).toBe(t.webPrompt.toolBackend)
     expect('backend' in (webToolDefinition().function.parameters.properties as object)).toBe(false)
     expect(backendLabel('brave')).toBe('Brave Search（付费）')
   })
 
   test('a paid backend is only offered together with the guide tool', () => {
-    const offered: BackendOption[] = [{ id: 'bing', paid: false }, { id: 'tavily', paid: true }]
+    const offered: BackendOption[] = [{ id: 'wikipedia', paid: false }, { id: 'tavily', paid: true }]
     expect(offerableBackends({}, offered)).toEqual(offered)
-    expect(offerableBackends({ tools: [{ type: 'function', function: { name: GUIDE_TOOL_NAME } }] }, offered)).toEqual([{ id: 'bing', paid: false }])
+    expect(offerableBackends({ tools: [{ type: 'function', function: { name: GUIDE_TOOL_NAME } }] }, offered)).toEqual([{ id: 'wikipedia', paid: false }])
   })
 
   test('arguments: query required, count clamped, backend lower-cased when given', () => {
@@ -291,7 +318,7 @@ describe('the tool', () => {
     expect(parseWebArguments('{"query":" hi "}')).toEqual({ query: 'hi', count: 5 })
     expect(parseWebArguments('{"query":"x","count":99}')).toEqual({ query: 'x', count: 10 })
     expect(parseWebArguments('{"query":"x","count":"3"}')).toEqual({ query: 'x', count: 3 })
-    for (const bad of ['{oops', '[]', '{}', '{"query":"  "}', '{"query":5}']) expect(parseWebArguments(bad)).toBeNull()
+    for (const bad of ['{oops', '[]', '{}', '{"query":"  "}', '{"query":5}', '{"query":[]}', '{"query":"[]"}', '{"query":"！？。"}', '{"query":"Python","query":"[]"}', '{"query":"x","query":"y"}']) expect(parseWebArguments(bad)).toBeNull()
   })
 
   test('results come with the not-instructions header, numbered, and long text is cut', () => {
@@ -332,11 +359,11 @@ describe('management patch', () => {
   })
 
   test('the view says whether a key is saved and never contains it', () => {
-    const view = describeWebSearch({ gatewayFirst: true, enabled: true, order: 'free-first', guide: '', guideRequired: true }, 'DEFAULT GUIDE', { tavily: 'secret-value' }, [{ id: 'tavily', state: 'ready' }, { id: 'brave', state: 'no-key' }, { id: 'duckduckgo', state: 'ready' }])
+    const view = describeWebSearch({ gatewayFirst: true, enabled: true, order: 'free-first', guide: '', guideRequired: true }, 'DEFAULT GUIDE', { tavily: 'secret-value' }, [{ id: 'tavily', state: 'ready' }, { id: 'brave', state: 'no-key' }, { id: 'yahoo', state: 'ready' }])
     expect(view.backends).toEqual([
       { id: 'tavily', needsKey: true, hasKey: true, state: 'ready' },
       { id: 'brave', needsKey: true, hasKey: false, state: 'no-key' },
-      { id: 'duckduckgo', needsKey: false, hasKey: false, state: 'ready' },
+      { id: 'yahoo', needsKey: false, hasKey: false, state: 'ready' },
     ])
     expect(JSON.stringify(view)).not.toContain('secret-value')
     expect(view).toMatchObject({ gatewayFirst: true, guide: '', defaultGuide: 'DEFAULT GUIDE', guideRequired: true })
@@ -429,7 +456,7 @@ const streamAnswer = (text: string) => sseResponse([
   'data: [DONE]\n\n',
 ])
 
-const OUTCOME: SearchOutcome = { backend: 'duckduckgo', hits: [{ title: 'Result One', url: 'https://example.com/a', snippet: 'about the thing' }] }
+const OUTCOME: SearchOutcome = { backend: 'yahoo', hits: [{ title: 'Result One', url: 'https://example.com/a', snippet: 'about the thing' }] }
 
 function setup(opts: {
   rounds: Round[]
@@ -478,7 +505,7 @@ function setup(opts: {
       gatewayFirst: () => opts.gatewayFirst === true,
       enabled: () => opts.enabled !== false,
       guide: () => ({ custom: opts.guide?.custom ?? '', required: opts.guide?.required === true }),
-      offer: () => ({ backends: opts.backends ?? [{ id: 'duckduckgo', paid: false }, { id: 'bing', paid: false }, { id: 'tavily', paid: true }], autoPaid: opts.autoPaid === true }),
+      offer: () => ({ backends: opts.backends ?? [{ id: 'yahoo', paid: false }, { id: 'wikipedia', paid: false }, { id: 'tavily', paid: true }], autoPaid: opts.autoPaid === true }),
       search: async (q: string, _n: number, _signal: AbortSignal, only?: string) => {
         queries.push(q)
         onlies.push(only)
@@ -515,10 +542,10 @@ describe('local model (buffered)', () => {
     expect(second[2]).toMatchObject({ role: 'tool', tool_call_id: 'call_1' })
     expect(second[2].content).toContain('Result One')
     expect(second[2].content).toContain('https://example.com/a')
-    expect(second[2].content).toContain('DuckDuckGo') // the model can say what it searched with
+    expect(second[2].content).toContain('Yahoo! JAPAN') // the model can say what it searched with
     expect(s.leases.released).toBe(1)
     await settled(s.records)
-    expect(s.records[0]).toMatchObject({ outcome: 'ok', webSearch: { searches: 1, backends: ['duckduckgo'] } })
+    expect(s.records[0]).toMatchObject({ outcome: 'ok', webSearch: { searches: 1, backends: ['yahoo'] } })
     expect(s.records[0]!.knowledge ?? null).toBeNull()
     expect(JSON.stringify(s.records[0])).not.toContain('news today')
   })
@@ -565,6 +592,8 @@ describe('local model (buffered)', () => {
     const a = setup({ rounds: [bad, () => answer('ok')] })
     expect((await a.post(chat())).status).toBe(200)
     expect(a.srv.seen[1].body.messages[2].content).toBe(t.webPrompt.invalidArguments)
+    await settled(a.records)
+    expect(a.records[0]?.webSearch?.invalidQueries).toBe(1)
 
     const b = setup({ rounds: [() => callOf(WEB_TOOL_NAME, { query: 'x' }), () => answer('no search')], searchFails: 'all' })
     expect((await b.post(chat())).status).toBe(200)
@@ -841,9 +870,9 @@ describe('naming a paid backend', () => {
     const s = setup({ rounds: [() => answer('x')] })
     await s.post(chat())
     const d = s.srv.seen[0].body.tools[0].function
-    expect(d.description).toContain('可用后端：DuckDuckGo（免费）、Bing（免费）、Tavily（付费）')
+    expect(d.description).toContain('可用后端：Yahoo! JAPAN（免费）、Wikipedia（免费）、Tavily（付费）')
     expect(d.description).toContain(t.webPrompt.autoFree)
-    expect(d.parameters.properties.backend.enum).toEqual(['duckduckgo', 'bing', 'tavily'])
+    expect(d.parameters.properties.backend.enum).toEqual(['yahoo', 'wikipedia', 'tavily'])
   })
 
   test('without a backend the gateway search is called with no `only` (it decides)', async () => {
@@ -871,10 +900,10 @@ describe('naming a paid backend', () => {
   })
 
   test('a free backend can be named without reading the guide (when the guide is not required); it is not counted as paid', async () => {
-    const s = setup({ rounds: [() => named('bing'), () => answer('x')] })
+    const s = setup({ rounds: [() => named('wikipedia'), () => answer('x')] })
     await s.post(chat())
-    expect(s.onlies).toEqual(['bing'])
-    expect(toolTexts(s.srv.seen[1].body)[0]).toContain('搜索后端：Bing（免费）')
+    expect(s.onlies).toEqual(['wikipedia'])
+    expect(toolTexts(s.srv.seen[1].body)[0]).toContain('搜索后端：Wikipedia（免费）')
     await settled(s.records)
     expect(s.records[0]).toMatchObject({ webSearch: { searches: 1, paid: 0 } })
   })
@@ -883,20 +912,20 @@ describe('naming a paid backend', () => {
     const s = setup({ rounds: [() => named('google'), () => answer('x')] })
     await s.post(chat())
     expect(s.queries).toEqual([])
-    expect(toolTexts(s.srv.seen[1].body)).toEqual(['没有这个后端：可用后端是 DuckDuckGo（免费）、Bing（免费）、Tavily（付费）。'])
+    expect(toolTexts(s.srv.seen[1].body)).toEqual(['没有这个后端：可用后端是 Yahoo! JAPAN（免费）、Wikipedia（免费）、Tavily（付费）。'])
   })
 
   test('a backend with no key is not offered: the paid names are gone from the enum', async () => {
-    const s = setup({ rounds: [() => answer('x')], backends: [{ id: 'duckduckgo', paid: false }, { id: 'bing', paid: false }] })
+    const s = setup({ rounds: [() => answer('x')], backends: [{ id: 'yahoo', paid: false }, { id: 'wikipedia', paid: false }] })
     await s.post(chat())
-    expect(s.srv.seen[0].body.tools[0].function.parameters.properties.backend.enum).toEqual(['duckduckgo', 'bing'])
+    expect(s.srv.seen[0].body.tools[0].function.parameters.properties.backend.enum).toEqual(['yahoo', 'wikipedia'])
     expect(s.srv.seen[0].body.tools[0].function.description).not.toContain('付费')
   })
 
   test('a client that has its own web_search_guide cannot be made to read ours: no paid backend is offered', async () => {
     const s = setup({ rounds: [() => answer('x')] })
     await s.post(chat({ tools: [{ type: 'function', function: { name: GUIDE_TOOL_NAME, parameters: {} } }] }))
-    expect(s.srv.seen[0].body.tools.find((x: any) => x.function.name === WEB_TOOL_NAME).function.parameters.properties.backend.enum).toEqual(['duckduckgo', 'bing'])
+    expect(s.srv.seen[0].body.tools.find((x: any) => x.function.name === WEB_TOOL_NAME).function.parameters.properties.backend.enum).toEqual(['yahoo', 'wikipedia'])
   })
 
   test('autoPaid (order is not free-only): the description says the gateway chooses', async () => {
@@ -923,7 +952,7 @@ describe('local model (streaming)', () => {
     expect(s.queries).toEqual(['stream q'])
     expect(s.srv.seen[1].body.messages[2].content).toContain('Result One')
     await settled(s.records)
-    expect(s.records[0]).toMatchObject({ outcome: 'ok', webSearch: { searches: 1, backends: ['duckduckgo'] } })
+    expect(s.records[0]).toMatchObject({ outcome: 'ok', webSearch: { searches: 1, backends: ['yahoo'] } })
     expect(s.leases.released).toBe(1)
   })
 })
@@ -1045,7 +1074,7 @@ describe('together with the knowledge tool', () => {
     const last = s.srv.seen[2].body.messages
     expect(last.filter((m: any) => m.role === 'tool').map((m: any) => m.content.includes('kb text'))).toEqual([true, false])
     await settled(s.records)
-    expect(s.records[0]).toMatchObject({ knowledge: { mode: 'tool', hits: 1, rounds: 2 }, webSearch: { searches: 1, backends: ['duckduckgo'] } })
+    expect(s.records[0]).toMatchObject({ knowledge: { mode: 'tool', hits: 1, rounds: 2 }, webSearch: { searches: 1, backends: ['yahoo'] } })
     expect('tools' in s.srv.seen[2].body).toBe(true)
   })
 

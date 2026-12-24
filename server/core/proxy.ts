@@ -31,7 +31,7 @@ import { clampTopK, resolveKnowledge, type KbRef, type KnowledgeBinding } from '
 import type { TagCount } from './kb/tags'
 import { addTool, formatHits, hasToolNamed, injectBlock, injectIntoSystem, MAX_TOOL_ROUNDS, messagesOf, queryOf, TOOL_NAME, type HitText } from './kb/inject'
 import { BACKENDS, type BackendId } from './web-search/backends'
-import { AllBackendsFailed, type BackendOption, type SearchOutcome } from './web-search/manager'
+import { AllBackendsFailed, type BackendOption, type Reporter, type SearchOutcome } from './web-search/manager'
 import { fetchFailureText, parseFetchArguments, type Page } from './web-search/fetch'
 import { addWebTools, dropClientSearch, backendLabel, backendList, FETCH_TOOL_NAME, formatPage, formatWebResults, GUIDE_TOOL_NAME, guideText, hasWebTool, MAX_LIMIT_ROUNDS, MAX_WEB_ROUNDS, offerableBackends, parseWebArguments, WEB_TOOL_NAME } from './web-search/tool'
 import { createToolHistory } from './kb/tool-history'
@@ -107,7 +107,7 @@ export interface WebSearchDeps {
   /** The usage guide setting: the user's own text ('' = the default) and whether it must be read first. */
   guide(): { custom: string, required: boolean }
   /** `only` = the backend the model named. */
-  search(query: string, count: number, signal: AbortSignal, only?: BackendId): Promise<SearchOutcome>
+  search(query: string, count: number, signal: AbortSignal, only?: BackendId, report?: Reporter): Promise<SearchOutcome>
   /** Backends the model may name now and whether the gateway may pick a paid one by itself (order setting is not free-only). */
   offer(): { backends: BackendOption[], autoPaid: boolean }
   /** Read one page as text for `fetch_url`; rejects with a PageFetchError. */
@@ -834,7 +834,10 @@ export function createProxy(deps: ProxyDeps) {
   /** The tool result of one `web_search` call; a failed search becomes text for the model, never an error. */
   async function runWebSearch(run: ToolRun, call: ToolCall, signal: AbortSignal): Promise<string> {
     const args = parseWebArguments(call.arguments)
-    if (!args) return t.webPrompt.invalidArguments
+    if (!args) {
+      run.web!.invalidQueries = (run.web!.invalidQueries ?? 0) + 1
+      return t.webPrompt.invalidArguments
+    }
     // A named backend must be one that was offered; a paid one needs the usage guide read first, whatever the guide setting says.
     let only: BackendId | undefined
     if (args.backend) {
@@ -844,7 +847,10 @@ export function createProxy(deps: ProxyDeps) {
       only = option.id
     }
     try {
-      const found = await bounded(deps.webSearch!.search(args.query, args.count, signal, only), signal)
+      const found = await bounded(deps.webSearch!.search(args.query, args.count, signal, only, attempt => {
+        const attempts = run.web!.attempts ??= []
+        if (attempts.length < 48) attempts.push(attempt)
+      }), signal)
       const web = run.web!
       web.searches++
       if (BACKENDS[found.backend].needsKey) web.paid++
@@ -854,6 +860,7 @@ export function createProxy(deps: ProxyDeps) {
       if (signal.aborted) throw e
       if (!(e instanceof AllBackendsFailed)) deps.onEvent?.({ type: 'web-search-error', error: e })
       run.web!.searches++
+      if (e instanceof AllBackendsFailed && e.noResults) return t.webPrompt.noResults
       return only ? fmt(t.webPrompt.backendFailed, { backend: backendLabel(only) }) : t.webPrompt.searchFailed
     }
   }

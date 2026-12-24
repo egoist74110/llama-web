@@ -1,6 +1,6 @@
-// Order, fallback and health of the search backends (decision 67 ③). By default the two without a key (DuckDuckGo, Bing)
-// come first and the keyed, paid ones (Tavily, Brave) are only the fallback; a setting puts the keyed ones first. A failed backend hands over to the next one; an
-// auth failure keeps a backend out until its key changes, a transient one for COOLDOWN_MS.
+// Free-only is enforced both in tool discovery and at execution time.
+import { createHash } from 'node:crypto'
+import { relevantHits, validQuery } from './relevance'
 import { BACKENDS, SearchError, type BackendId, type SearchHit, type SearchOrder } from './backends'
 
 export const COOLDOWN_MS = 60_000
@@ -9,17 +9,25 @@ export const MAX_COUNT = 10
 const SEARCH_TIMEOUT_MS = 12_000
 
 const KEYED: BackendId[] = ['tavily', 'brave']
-const FREE: BackendId[] = ['duckduckgo', 'bing']
+const FREE: BackendId[] = ['yahoo', 'wikipedia']
 
 export interface WebSearchDeps {
   /** Keys by backend id ('' or absent = none). */
   getKeys(): Partial<Record<BackendId, string>>
-  /** Which group is tried first; absent = free-first, so paid backends are only spent when the free ones fail. */
+  /** Which group is tried first; absent = free-only. */
   getOrder?(): SearchOrder
   fetchImpl?: typeof fetch
   now?: () => number
   timeoutMs?: number
 }
+
+export const CACHE_MS = 3 * 60_000
+export interface SearchAttempt {
+  backend: BackendId
+  result: 'ok' | 'cache' | 'empty' | 'irrelevant' | 'disabled' | 'timeout' | 'rate-limit' | 'challenge' | 'auth' | 'http' | 'network' | 'format' | 'cooldown' | 'blocked' | 'no-key'
+  status?: number
+}
+export type Reporter = (attempt: SearchAttempt) => void
 
 export interface SearchOutcome {
   hits: SearchHit[]
@@ -28,7 +36,7 @@ export interface SearchOutcome {
 }
 
 export class AllBackendsFailed extends Error {
-  constructor() { super('no search backend answered'); this.name = 'AllBackendsFailed' }
+  constructor(public readonly noResults = false) { super('no search backend answered'); this.name = 'AllBackendsFailed' }
 }
 
 export type BackendState = 'ready' | 'blocked' | 'cooldown' | 'no-key'
@@ -63,45 +71,90 @@ export function createWebSearch(deps: WebSearchDeps) {
   /** Backends in the order they are tried, with their keys: just `only` when the model named one. */
   function plan(only?: BackendId): Array<{ id: BackendId, key: string, state: BackendState }> {
     const keys = deps.getKeys()
-    const mode = deps.getOrder?.()
+    const mode = deps.getOrder?.() ?? 'free-only'
     const order = only ? [only] : mode === 'keyed-first' ? [...KEYED, ...FREE] : mode === 'free-only' ? FREE : [...FREE, ...KEYED]
     return order.map(id => ({ id, key: keys[id] ?? '', state: stateOf(id, keys[id] ?? '') }))
   }
 
-  /** Search with the first backend that gives results (only `only`, when given). Throws AllBackendsFailed when none does; an aborted `signal` rethrows its reason. */
-  async function search(query: string, count: number, signal: AbortSignal, only?: BackendId): Promise<SearchOutcome> {
+  // Never retain queries in the cache or request log. Cache only successful free results.
+  const cache = new Map<string, { until: number, hits: SearchHit[] }>()
+  async function search(query: string, count: number, signal: AbortSignal, only?: BackendId, report?: Reporter): Promise<SearchOutcome> {
+    signal.throwIfAborted()
+    query = query.trim().slice(0, 400)
+    if (!validQuery(query)) throw new AllBackendsFailed()
     const n = Math.max(1, Math.min(MAX_COUNT, Math.floor(count) || DEFAULT_COUNT))
-    for (const { id, key, state } of plan(only)) {
-      if (state !== 'ready') continue
-      if (signal.aborted) throw signal.reason ?? new Error('aborted')
+    const mode = deps.getOrder?.() ?? 'free-only'
+    if (only && mode === 'free-only' && !FREE.includes(only)) {
+      report?.({ backend: only, result: 'disabled' })
+      throw new AllBackendsFailed()
+    }
+    const candidates = plan(only)
+    const cacheId = (id: BackendId) => createHash('sha256').update(JSON.stringify([id, query, n])).digest('hex')
+    const firstFree = candidates.find(c => FREE.includes(c.id))
+    let answered = false
+    for (const { id, key, state } of candidates) {
+      signal.throwIfAborted()
+      // Check the whole free group before hitting an empty primary again.
+      if (id === firstFree?.id) {
+        for (const candidate of candidates) {
+          if (!FREE.includes(candidate.id)) continue
+          const cached = cache.get(cacheId(candidate.id))
+          if (cached && cached.until > now()) {
+            report?.({ backend: candidate.id, result: 'cache' })
+            return { backend: candidate.id, hits: cached.hits }
+          }
+        }
+      }
+      if (state !== 'ready') {
+        report?.({ backend: id, result: state })
+        continue
+      }
       const own = new AbortController()
       const onAbort = () => own.abort(signal.reason)
       signal.addEventListener('abort', onAbort, { once: true })
       const timer = setTimeout(() => own.abort(new Error('timeout')), deps.timeoutMs ?? SEARCH_TIMEOUT_MS)
       try {
-        const hits = await BACKENDS[id].search(query, { count: n, signal: own.signal, fetchImpl, key })
-        if (hits.length) {
-          health.delete(id)
-          return { hits, backend: id }
+        const raw = await BACKENDS[id].search(query, { count: n, signal: own.signal, fetchImpl, key })
+        own.signal.throwIfAborted()
+        const hits = relevantHits(query, raw).slice(0, n)
+        if (!hits.length) {
+          answered = true
+          report?.({ backend: id, result: raw.length ? 'irrelevant' : 'empty' })
+          continue
         }
-        // An empty answer is no failure of the backend: the next one may know more.
+        health.delete(id)
+        if (FREE.includes(id) && JSON.stringify(hits).length <= 32768) {
+          const cacheKey = cacheId(id)
+          cache.delete(cacheKey)
+          if (cache.size >= 128) cache.delete(cache.keys().next().value!)
+          cache.set(cacheKey, { until: now() + CACHE_MS, hits })
+        }
+        report?.({ backend: id, result: 'ok' })
+        return { hits, backend: id }
       } catch (e) {
         if (signal.aborted) throw signal.reason ?? e
-        const kind = e instanceof SearchError ? e.kind : 'transient'
-        if (kind === 'auth') health.set(id, { blockedKey: key })
-        else if (kind === 'transient') health.set(id, { cooldownUntil: now() + COOLDOWN_MS })
+        const status = e instanceof SearchError ? Number(/^HTTP (\d{3})$/.exec(e.message)?.[1]) : 0
+        const auth = e instanceof SearchError && e.kind === 'auth' && BACKENDS[id].needsKey
+        const result = own.signal.aborted ? 'timeout' : status === 429 ? 'rate-limit' : auth ? 'auth'
+          : e instanceof SearchError && e.message === 'challenge' ? 'challenge'
+          : e instanceof SearchError && ['format', 'bad response'].includes(e.message) ? 'format'
+          : status ? 'http' : 'network'
+        report?.({ backend: id, result, ...(status ? { status } : {}) })
+        if (auth) health.set(id, { blockedKey: key })
+        else health.set(id, { cooldownUntil: now() + COOLDOWN_MS })
       } finally {
         clearTimeout(timer)
         signal.removeEventListener('abort', onAbort)
       }
     }
-    throw new AllBackendsFailed()
+    throw new AllBackendsFailed(answered)
   }
 
-  /** Backends that can answer right now (free ones first), independent of the order setting: what the model may name. */
+  /** Backends that can answer right now (free ones first), subject to the selected spending policy. */
   function available(): BackendOption[] {
     const keys = deps.getKeys()
-    return [...FREE, ...KEYED]
+    const ids = (deps.getOrder?.() ?? 'free-only') === 'free-only' ? FREE : [...FREE, ...KEYED]
+    return ids
       .filter(id => stateOf(id, keys[id] ?? '') === 'ready')
       .map(id => ({ id, paid: BACKENDS[id].needsKey }))
   }

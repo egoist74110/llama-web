@@ -1,6 +1,7 @@
 // The tools the gateway adds to a chat request (decision 67 ①): `web_search` and `fetch_url`. Definitions, argument
 // parsing and the text a model gets back. Pure functions; the labels come from the dictionary of the saved locale and
 // are plain descriptions of the function, not instructions: how to use search is left to the user's own prompts.
+import { validQuery } from './relevance'
 import { fmt, t } from '../i18n'
 import { BACKENDS, type BackendId, type SearchHit } from './backends'
 import { DEFAULT_FETCH_CHARS, MAX_FETCH_CHARS, type Page } from './fetch'
@@ -136,8 +137,10 @@ export function parseWebArguments(text: string): { query: string, count: number,
   let v: unknown
   try { v = JSON.parse(text.trim() || '{}') } catch { return null }
   if (!v || typeof v !== 'object' || Array.isArray(v)) return null
+  // JSON.parse silently keeps the last duplicate. Never let a second query overwrite the first.
+  if ((text.match(/"query"\s*:/g) ?? []).length > 1) return null
   const o = v as Record<string, unknown>
-  if (typeof o.query !== 'string' || !o.query.trim()) return null
+  if (typeof o.query !== 'string' || !validQuery(o.query.trim().slice(0, 400))) return null
   const raw = typeof o.count === 'number' ? o.count : typeof o.count === 'string' && /^\d+$/.test(o.count) ? Number(o.count) : DEFAULT_COUNT
   const count = Number.isFinite(raw) ? Math.max(1, Math.min(MAX_COUNT, Math.floor(raw))) : DEFAULT_COUNT
   const backend = typeof o.backend === 'string' && o.backend.trim() ? o.backend.trim().toLowerCase() : undefined

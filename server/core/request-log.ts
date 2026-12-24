@@ -59,6 +59,8 @@ export interface WebSearchSummary {
   /** Searches a paid backend answered (the model asked for it by name). */
   paid: number
   backends: string[]
+  attempts?: import('./web-search/manager').SearchAttempt[]
+  invalidQueries?: number
 }
 
 export interface KnowledgeSummary {
