@@ -1,5 +1,10 @@
 # 交接记录
 
+## 2026-12-24 · 中文网页和专用检索
+
+- 决定 67。头条搜索用于中文网页，Yahoo! JAPAN 优先处理带英文项目名的中文文档。中文候选中百度、搜狗、360、神马和夸克等因验证、超时或连续测试无稳定结果未启用。头条偶有空结果，启用关键词过滤和免费回退。GitHub 限公开仓库、发行版、标签与按编号查 Issue/PR，不复用本机 gh 登录。另接入 Stack Exchange 问答与 arXiv 论文。用法见 [web-search.md](web-search.md)。
+- 全工作区 2042 通过、62 跳过，类型检查、桌面构建和重启通过。Strata 六次自动分流分别命中头条、Yahoo! JAPAN、GitHub、Stack Exchange、arXiv、Wikipedia，均 HTTP 200，付费 0 次。未通过远端 Desktop 复测。
+
 ## 2026-12-24 · 免费搜索后端与结果过滤
 
 - 决定 67。移除 DuckDuckGo 和 Bing，改用 Yahoo! JAPAN 网页搜索及 Wikipedia 百科回退。free-only 同时关闭付费后端的展示及点名执行。无效查询直接拒绝，结果按关键词、站点和重复 URL 过滤。成功免费结果进程内缓存 3 分钟、128 条。请求日志 webSearch.attempts 记录后端、结果码和 HTTP 错误状态，不记搜索词、网址或密钥。

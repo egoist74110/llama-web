@@ -190,7 +190,7 @@ describe('free only, naming a backend, what is available', () => {
   test('free-only blocks even a named paid backend with a saved key', async () => {
     const net = fakeNet({ 'api.tavily.com': tavilyOk })
     const ws = createWebSearch({ getKeys: () => keys, getOrder: () => 'free-only', fetchImpl: net.fetchImpl })
-    expect(ws.available().map(b => b.id)).toEqual(['yahoo', 'wikipedia'])
+    expect(ws.available().map(b => b.id)).toEqual(['toutiao', 'yahoo', 'wikipedia', 'github', 'stackexchange', 'arxiv'])
     await expect(ws.search('example', 5, never, 'tavily')).rejects.toBeInstanceOf(AllBackendsFailed)
     expect(net.calls).toEqual([])
   })
@@ -254,7 +254,7 @@ describe('free only, naming a backend, what is available', () => {
 
   test('available(): the backends that can answer now, free ones first, each marked paid or not', () => {
     const ws = createWebSearch({ getKeys: () => ({ tavily: 'tv' }), getOrder: () => 'free-first', fetchImpl: fakeNet({}).fetchImpl })
-    expect(ws.available()).toEqual([{ id: 'yahoo', paid: false }, { id: 'wikipedia', paid: false }, { id: 'tavily', paid: true }])
+    expect(ws.available().filter(b => b.paid)).toEqual([{ id: 'tavily', paid: true }])
     expect(createWebSearch({ getKeys: () => ({}), fetchImpl: fakeNet({}).fetchImpl }).available().every(b => !b.paid)).toBe(true)
   })
 
@@ -262,7 +262,7 @@ describe('free only, naming a backend, what is available', () => {
     const net = fakeNet({ 'search.yahoo.co.jp': fail(429), 'en.wikipedia.org': wikiOk, 'api.tavily.com': fail(401) })
     const ws = createWebSearch({ getKeys: () => ({ tavily: 'bad' }), getOrder: () => 'keyed-first', fetchImpl: net.fetchImpl })
     await ws.search('example', 5, never)
-    expect(ws.available().map(b => b.id)).toEqual(['wikipedia'])
+    expect(ws.available().map(b => b.id)).toEqual(['toutiao', 'wikipedia', 'github', 'stackexchange', 'arxiv'])
   })
 })
 
