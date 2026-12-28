@@ -29,6 +29,7 @@ import type { SpeedMeter } from './speed'
 import { SchedulerError, type Lease, type NoRoomDetail, type Scheduler, type Target } from './scheduler'
 import { clampTopK, resolveKnowledge, type KbRef, type KnowledgeBinding } from './kb/binding'
 import type { TagCount } from './kb/tags'
+import { responsesPath, inputMessages, responseText, flattenTools, responseCalls, respond, stripResponse, mergeResponseUsage, ResponsesRound } from './responses-tools'
 import { addTool, formatHits, hasToolNamed, injectBlock, injectIntoSystem, MAX_TOOL_ROUNDS, messagesOf, queryOf, TOOL_NAME, type HitText } from './kb/inject'
 import { BACKENDS, type BackendId } from './web-search/backends'
 import { AllBackendsFailed, type BackendOption, type Reporter, type SearchOutcome } from './web-search/manager'
@@ -348,6 +349,7 @@ interface RoundTarget {
 
 /** A request that goes through the tool loop: the body (mutated between rounds) and the counters of the request record. */
 interface ToolRun {
+  responses?: boolean
   json: any
   /** The knowledge tool (`search_knowledge`) is part of this run (decision 65 ⑪); false for a run with only the web tool. */
   kb: boolean
@@ -696,11 +698,12 @@ export function createProxy(deps: ProxyDeps) {
   /**
    * Resolve the knowledge this request uses (the request's `knowledge` field over `binding`), remove the field from the
    * body (always, so it never reaches an upstream) and apply it: inject mode puts the retrieved block into the system
-   * message, tool mode adds `search_knowledge` and returns what the loop needs. Only POST /v1/chat/completions with a JSON
+   * message, tool mode adds `search_knowledge` and returns what the loop needs. Only chat completions and Responses with a JSON
    * object body; everything else is left alone. `changed` = the body was modified and has to be encoded again.
    */
   async function applyKnowledge(req: Request, trace: RequestTrace, json: any, path: string, binding: KnowledgeBinding | undefined, meta: RequestMeta | undefined): Promise<{ error: Response } | { changed: boolean, tool: ToolRun | null }> {
-    if (req.method !== 'POST' || !CHAT_PATH.test(path) || !json || typeof json !== 'object' || Array.isArray(json)) return { changed: false, tool: null }
+    const responses = responsesPath.test(path)
+    if (req.method !== 'POST' || (!responses && !CHAT_PATH.test(path)) || !json || typeof json !== 'object' || Array.isArray(json)) return { changed: false, tool: null }
     const hadField = 'knowledge' in json
     const raw = json.knowledge
     delete json.knowledge
@@ -714,7 +717,8 @@ export function createProxy(deps: ProxyDeps) {
     }
     if (r.skipped.length) deps.onEvent?.({ type: 'kb-skipped', ids: r.skipped })
     const eff = r.effective
-    if (!eff || !messagesOf(json)) return { changed: hadField, tool: null }
+    const messages = responses ? inputMessages(json.input) : messagesOf(json)
+    if (!eff || !messages) return { changed: hadField, tool: null }
 
     if (eff.mode === 'tool') {
       // The client's own tool of that name wins: nothing is added and the request passes through.
@@ -726,21 +730,23 @@ export function createProxy(deps: ProxyDeps) {
         deps.onEvent?.({ type: 'kb-error', error: e })
       }
       addTool(json, eff.kbs.map(id => bases.find(b => b.id === id)?.name ?? id), counts)
+      if (responses) flattenTools(json, json.tools.length - 1)
       const summary: KnowledgeSummary = { mode: 'tool', kbs: eff.kbs, hits: 0, rounds: 0 }
       trace.knowledge = summary
-      return { changed: true, tool: { json, kb: true, kbs: eff.kbs, topK: eff.topK, tags: eff.tags, minSimilarity: eff.minSimilarity, available: counts.map(x => x.tag), summary } }
+      return { changed: true, tool: { json, responses, kb: true, kbs: eff.kbs, topK: eff.topK, tags: eff.tags, minSimilarity: eff.minSimilarity, available: counts.map(x => x.tag), summary } }
     }
 
     const summary: KnowledgeSummary = { mode: 'inject', kbs: eff.kbs, hits: 0, rounds: 0 }
     trace.knowledge = summary
-    const query = queryOf(json)
+    const query = queryOf({ messages })
     if (!query) return { changed: hadField, tool: null }
     try {
       const found = await bounded(kn.search(eff.kbs, query, { topK: eff.topK, tags: eff.tags, minSimilarity: eff.minSimilarity }), req.signal)
       summary.rounds = 1
       summary.hits = found.hits.length
       if (!found.hits.length) return { changed: hadField, tool: null }
-      injectIntoSystem(json, injectBlock(found.hits))
+      if (responses) json.instructions = [json.instructions, injectBlock(found.hits)].filter(Boolean).join('\n\n')
+      else injectIntoSystem(json, injectBlock(found.hits))
       return { changed: true, tool: null }
     } catch (e) {
       // The client left while it waited: nothing to answer. Any other failure: the chat goes on without knowledge.
@@ -770,6 +776,9 @@ export function createProxy(deps: ProxyDeps) {
     if (!Array.isArray(run.json.tools)) return
     run.json.tools = run.json.tools.filter((t: any) => !owned.includes(t?.function?.name ?? t?.name))
     if (!run.json.tools.length) delete run.json.tools
+    if (run.responses && (owned.includes(run.json.tool_choice?.name) || (!run.json.tools && run.json.tool_choice === 'required'))) {
+      delete run.json.tool_choice
+    }
   }
 
   function rememberTurn(run: ToolRun, calls: ToolCall[], content: string | null) {
@@ -784,35 +793,50 @@ export function createProxy(deps: ProxyDeps) {
     if (!run.kb || !calls?.length) return
     const results = await runSearches(run, calls, signal)
     run.summary.rounds++
+    if (run.responses) {
+      const output = calls.map(c => ({ type: 'function_call', call_id: c.id, name: c.name, arguments: c.arguments }))
+      respond(run.json, { output }, calls, results)
+      return
+    }
     run.json.messages.push(...followUp({ content: null }, calls, results))
   }
 
   /**
    * Add `web_search` (decision 67) when the switch that applies to this request is on, after the knowledge step: the tool
-   * joins the run knowledge tool mode made, or starts a run of its own. Only POST /v1/chat/completions with a JSON object
+   * joins the run knowledge tool mode made, or starts a run of its own. Only chat completions and Responses with a JSON object
    * body that has messages; a client's own `web_search` wins by default.
    */
   function applyWebSearch(req: Request, trace: RequestTrace, json: any, path: string, enabled: boolean, tool: ToolRun | null, meta?: RequestMeta): { changed: boolean, tool: ToolRun | null } {
     const same = { changed: false, tool }
     const active = !analysisCalls.has(req) && enabled && deps.webSearch?.enabled()
     if (!active && !tool) return same
-    if (req.method !== 'POST' || !CHAT_PATH.test(path) || !json || typeof json !== 'object' || Array.isArray(json) || !messagesOf(json)) return same
+    const responses = responsesPath.test(path)
+    if (req.method !== 'POST' || (!responses && !CHAT_PATH.test(path)) || !json || typeof json !== 'object' || Array.isArray(json)) return same
+    const messages = responses ? inputMessages(json.input) : messagesOf(json)
+    if (!messages) return same
     const binding = tool?.kb ? JSON.stringify([tool.kbs, tool.tags, tool.topK, tool.minSimilarity]) : ''
     const guide = active ? deps.webSearch?.guide() : undefined
     const content = guide ? guideText(guide.custom) : ''
-    const turn = history(meta, [trace.modelId, json.model], json.messages, content, binding)
+    const turn = history(meta, [trace.modelId, json.model, responses], messages, content, binding)
     if (tool) tool.history = turn
     if (!guide || !deps.webSearch) return same
-    if (hasWebTool(json)) {
+    const nativeSearch = (x: any) => responses && /^web_search(?:_preview)?(?:_\d{4}_\d{2}_\d{2})?$/.test(x?.type)
+    if (hasWebTool(json) || (Array.isArray(json.tools) && json.tools.some(nativeSearch))) {
       if (!deps.webSearch.gatewayFirst?.()) return same
       dropClientSearch(json)
+      if (responses) {
+        json.tools = json.tools.filter((x: any) => !nativeSearch(x))
+        if (nativeSearch(json.tool_choice)) json.tool_choice = { type: 'function', name: WEB_TOOL_NAME }
+      }
     }
     const offer = deps.webSearch.offer()
     const backends = offerableBackends(json, offer.backends)
     const names = addWebTools(json, { needsGuide: guide.required && !turn.read, backends, autoPaid: offer.autoPaid })
+    if (responses) flattenTools(json, json.tools.length - names.length)
     const web: WebSearchSummary = { searches: 0, fetches: 0, paid: 0, backends: [] }
     trace.webSearch = web
     const run: ToolRun = tool ?? { json, kb: false, kbs: [], topK: 0, tags: [], minSimilarity: null, available: [], summary: { mode: 'tool', kbs: [], hits: 0, rounds: 0 } }
+    run.responses = responses
     run.web = web
     run.webNames = names
     run.webBackends = backends
@@ -952,7 +976,7 @@ export function createProxy(deps: ProxyDeps) {
         let obj: any = null
         if (res.ok) { try { obj = JSON.parse(text) } catch { /* not JSON: relayed as it is */ } }
         const message = obj?.choices?.[0]?.message
-        const calls = callsOfMessage(message)
+        const calls = run.responses ? responseCalls(obj) : callsOfMessage(message)
         if (obj && usedRounds(run) < maxRounds(run) && allOurs(calls, toolNames(run))) {
           prior = addUsage(prior, obj.usage)
           run.summary.rounds++
@@ -963,7 +987,8 @@ export function createProxy(deps: ProxyDeps) {
             finish(499, 'aborted')
             return errorResponse(499, 'cancelled', t.api.cancelled)
           }
-          json.messages.push(...followUp({ content: typeof message.content === 'string' ? message.content : null, extra: typeof message.reasoning_content === 'string' ? { reasoning_content: message.reasoning_content } : {} }, calls, results))
+          if (run.responses) respond(json, obj, calls, results)
+          else json.messages.push(...followUp({ content: typeof message.content === 'string' ? message.content : null, extra: typeof message.reasoning_content === 'string' ? { reasoning_content: message.reasoning_content } : {} }, calls, results))
           continue
         }
         // Gateway calls never go to the client. Past the cap the model is told so (twice at most) and has to answer;
@@ -975,16 +1000,20 @@ export function createProxy(deps: ProxyDeps) {
             prior = addUsage(prior, obj.usage)
             run.limitRounds = (run.limitRounds ?? 0) + 1
             run.summary.rounds++
-            json.messages.push(...followUp({ content: typeof message.content === 'string' ? message.content : null, extra: typeof message.reasoning_content === 'string' ? { reasoning_content: message.reasoning_content } : {} }, calls, calls.map(() => t.webPrompt.limitReached)))
+            if (run.responses) respond(json, obj, calls, calls.map(() => t.webPrompt.limitReached))
+            else json.messages.push(...followUp({ content: typeof message.content === 'string' ? message.content : null, extra: typeof message.reasoning_content === 'string' ? { reasoning_content: message.reasoning_content } : {} }, calls, calls.map(() => t.webPrompt.limitReached)))
             continue
           }
-          stripCalls(obj, dropNames, t.webPrompt.limitReached)
+          if (run.responses) stripResponse(obj, dropNames, t.webPrompt.limitReached)
+          else stripCalls(obj, dropNames, t.webPrompt.limitReached)
           stripped = true
         }
-        if (message) rememberTurn(run, calls, message.content)
+        if (run.responses) rememberTurn(run, calls, responseText(obj))
+        else if (message) rememberTurn(run, calls, message.content)
         let out = text
         if (obj && hasUsage(prior)) {
-          obj.usage = { ...(obj.usage && typeof obj.usage === 'object' ? obj.usage : {}), ...addUsage(prior, obj.usage) }
+          if (run.responses) mergeResponseUsage(obj, prior)
+          else obj.usage = { ...(obj.usage && typeof obj.usage === 'object' ? obj.usage : {}), ...addUsage(prior, obj.usage) }
           out = JSON.stringify(obj)
         } else if (stripped) out = JSON.stringify(obj)
         trace.chunk(enc.encode(out))
@@ -1076,7 +1105,7 @@ export function createProxy(deps: ProxyDeps) {
         const { res, ac, cleanup } = up
         current = ac
         if (first) { trace.startFlow(); first = false }
-        let round!: StreamRound
+        let round!: StreamRound | ResponsesRound
         try {
           if (!res.ok || !res.body) {
             // Headers are already sent as SSE: the upstream's own body is relayed as an event, or one from the dictionary.
@@ -1092,7 +1121,7 @@ export function createProxy(deps: ProxyDeps) {
           }
           const reader = res.body.getReader()
           const splitter = new SseSplitter()
-          round = new StreamRound(run.summary.rounds > (run.history?.resume ? 1 : 0))
+          round = run.responses ? new ResponsesRound() : new StreamRound(run.summary.rounds > (run.history?.resume ? 1 : 0))
           for (;;) {
             const { done, value } = await reader.read()
             if (done) break
@@ -1111,7 +1140,8 @@ export function createProxy(deps: ProxyDeps) {
           run.summary.rounds++
           await emit(': knowledge search\n\n', gone.signal)
           const results = await runSearches(run, calls, gone.signal)
-          json.messages.push(...followUp({ content: round.content || null, extra: round.reasoning ? { reasoning_content: round.reasoning } : {} }, calls, results))
+          if (round instanceof ResponsesRound) respond(json, round.response, calls, results)
+          else json.messages.push(...followUp({ content: round.content || null, extra: round.reasoning ? { reasoning_content: round.reasoning } : {} }, calls, results))
           continue
         }
         // Same as in toolBuffered: only the client-owned calls leave the gateway.
@@ -1122,7 +1152,8 @@ export function createProxy(deps: ProxyDeps) {
             run.limitRounds = (run.limitRounds ?? 0) + 1
             run.summary.rounds++
             await emit(': web search limit\n\n', gone.signal)
-            json.messages.push(...followUp({ content: round.content || null, extra: round.reasoning ? { reasoning_content: round.reasoning } : {} }, calls, calls.map(() => t.webPrompt.limitReached)))
+            if (round instanceof ResponsesRound) respond(json, round.response, calls, calls.map(() => t.webPrompt.limitReached))
+            else json.messages.push(...followUp({ content: round.content || null, extra: round.reasoning ? { reasoning_content: round.reasoning } : {} }, calls, calls.map(() => t.webPrompt.limitReached)))
             continue
           }
           await emit(round.flushWithout(prior, dropNames, t.webPrompt.limitReached), gone.signal)

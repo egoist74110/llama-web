@@ -220,8 +220,8 @@ export class UsageTap {
     const text = new TextDecoder().decode(all.subarray(Math.max(0, all.byteLength - this.keep)))
     const head = () => new TextDecoder().decode(this.head)
     return {
-      promptTokens: lastNumber(text, 'prompt_tokens') ?? lastNumber(head(), 'prompt_tokens'),
-      completionTokens: lastNumber(text, 'completion_tokens'),
+      promptTokens: lastNumber(text, 'prompt_tokens') ?? lastNumber(head(), 'prompt_tokens') ?? lastNumber(text, 'input_tokens'),
+      completionTokens: lastNumber(text, 'completion_tokens') ?? lastNumber(text, 'output_tokens'),
       promptPerSecond: lastNumber(text, 'prompt_per_second'),
       predictedPerSecond: lastNumber(text, 'predicted_per_second'),
     }

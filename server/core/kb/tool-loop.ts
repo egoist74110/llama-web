@@ -16,8 +16,8 @@ const num = (v: unknown) => (typeof v === 'number' && Number.isFinite(v) ? v : 0
 /** `a` + the numbers of a response's `usage` object (anything missing counts as 0). */
 export function addUsage(a: Usage, usage: unknown): Usage {
   const u = (usage && typeof usage === 'object' ? usage : {}) as Record<string, unknown>
-  const prompt = num(u.prompt_tokens)
-  const completion = num(u.completion_tokens)
+  const prompt = num(u.prompt_tokens ?? u.input_tokens)
+  const completion = num(u.completion_tokens ?? u.output_tokens)
   return {
     prompt_tokens: a.prompt_tokens + prompt,
     completion_tokens: a.completion_tokens + completion,

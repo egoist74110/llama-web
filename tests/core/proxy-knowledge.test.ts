@@ -229,6 +229,7 @@ function setup(opts: {
   allowed?: string[] | null
   ready?: boolean
   knowledge?: boolean
+  web?: boolean
   /** Tags (with chunk counts) the fake knowledge bases report. */
   tagCounts?: Array<{ tag: string, count: number }>
 }) {
@@ -274,6 +275,12 @@ function setup(opts: {
     getModels: () => models, getSettings: () => defaultSettings(), heartbeatMs: 10,
     getUpstreams: () => upstreams, getUpstreamKey: () => UPSTREAM_KEY,
     onRequest: r => records.push(r), onEvent: e => events.push(e),
+    webSearch: opts.web ? {
+      enabled: () => true, guide: () => ({ required: false, custom: '' }),
+      offer: () => ({ backends: [], autoPaid: false }),
+      search: async () => ({ backend: 'yahoo', hits: [{ title: 'Example', url: 'https://example.com', snippet: 'web result' }] }),
+      fetchPage: async () => { throw new Error('unexpected fetch') },
+    } : undefined,
     ...(opts.knowledge === false ? {} : { knowledge }),
   })
   const post = (body: unknown, init: { signal?: AbortSignal, path?: string } = {}) =>
@@ -896,5 +903,78 @@ describe('tags and minSimilarity', () => {
     const floor = setup({ rounds: [() => jsonCallWith({ query: 'q', min_similarity: 0, minSimilarity: 0 }), () => jsonAnswer('ok')], profile: bind({ mode: 'tool', minSimilarity: 0.7 }) })
     await floor.post(chat())
     expect(floor.filters[0]!.minSimilarity).toBe(0.7)
+  })
+})
+
+describe('Responses gateway tools', () => {
+  const route = { path: '/v1/responses' }
+  const call = (name: string) => ({ type: 'function_call', name, call_id: 'call_' + name, arguments: '{"query":"install"}' })
+  const usage = { input_tokens: 7, output_tokens: 2, total_tokens: 9 }
+  const first = { output: [{ type: 'reasoning', summary: [] }, call('search_knowledge'), call('web_search')], usage }
+  const last = { output: [{ type: 'message', content: [{ type: 'output_text', text: 'answer' }] }], usage }
+  for (const stream of [false, true]) test('executes both tools and returns only the final response, stream=' + stream, async () => {
+    const binding = bind({ mode: 'tool' })
+    const s = setup({ profile: binding, upstream: binding, web: true, rounds: [first, last].map(response => () => stream
+      ? sseResponse([sseEvent({ type: 'response.output_item.done', item: response.output.at(-1) }), sseEvent({ type: 'response.completed', response })])
+      : Response.json(response)) })
+    const client = { type: 'function', name: 'client', parameters: { type: 'object' } }
+    const res = await s.post({ model: stream ? 'Strata-qwen-x' : 'Alpha:KB', input: 'question', tools: [client], stream, store: false }, route)
+    const text = await res.text()
+    expect(s.srv.seen).toHaveLength(2)
+    const body = s.srv.seen[0].body
+    expect(body.tools[0]).toEqual(client)
+    expect(body.tools.map((x: any) => x.name)).toEqual(expect.arrayContaining(['search_knowledge', 'web_search', 'fetch_url']))
+    expect(body.tools[1].function).toBeUndefined()
+    const input = s.srv.seen[1].body.input
+    expect(input[0]).toEqual({ role: 'user', content: 'question' })
+    expect(input[1].type).toBe('reasoning')
+    expect(input.at(-2)).toMatchObject({ type: 'function_call_output', call_id: 'call_search_knowledge', output: expect.stringContaining(HIT.text) })
+    expect(input.at(-1).output).toContain('web result')
+    expect(text).not.toContain('call_web_search')
+    expect(text).toContain('answer')
+    expect((stream ? sseData(text).at(-1).response : JSON.parse(text)).usage).toEqual({ input_tokens: 14, output_tokens: 4, total_tokens: 18 })
+  })
+
+  test('native search stays client-owned by default', async () => {
+    const s = setup({ web: true, rounds: [() => Response.json(last)] })
+    const tools = [{ type: 'web_search_preview' }]
+    await (await s.post({ model: 'Alpha:KB', input: 'question', tools }, route)).text()
+    expect(s.srv.seen[0].body.tools).toEqual(tools)
+  })
+
+  test('mixed stream hides gateway arguments and resumes after client output', async () => {
+    const client = call('client')
+    const mixed = { output: [call('search_knowledge'), client] }
+    const s = setup({ profile: bind({ mode: 'tool' }), rounds: [
+      () => sseResponse([
+        sseEvent({ type: 'response.output_item.added', output_index: 0, item: mixed.output[0] }),
+        sseEvent({ type: 'response.function_call_arguments.delta', output_index: 0, delta: 'hidden' }),
+        sseEvent({ type: 'response.output_item.done', output_index: 1, item: client }),
+        sseEvent({ type: 'response.completed', response: mixed }),
+      ]),
+      () => Response.json(last),
+    ] })
+    const body = { model: 'Alpha:KB', input: 'question', tools: [{ type: 'function', name: 'client' }] }
+    const text = await (await s.post({ ...body, stream: true }, route)).text()
+    expect(text).not.toContain('hidden')
+    expect(sseData(text)[0].output_index).toBe(0)
+    expect(sseData(text).at(-1).response.output).toEqual([client])
+    expect(s.searches).toHaveLength(0)
+    const input = [{ role: 'user', content: 'question' }, client, { type: 'function_call_output', call_id: client.call_id, output: 'done' }]
+    await (await s.post({ ...body, input }, route)).text()
+    expect(s.srv.seen[1].body.input.at(-1).output).toContain(HIT.text)
+  })
+
+  test('inject mode preserves instructions and checks permissions', async () => {
+    const body = { model: 'Alpha:KB', instructions: 'original', input: [{ role: 'user', content: [{ type: 'input_text', text: 'question' }] }], knowledge: { kbs: ['manual'] } }
+    const s = setup({ rounds: [() => Response.json(last)] })
+    await (await s.post(body, route)).text()
+    expect(s.searches[0]?.q).toBe('question')
+    expect(s.srv.seen[0].body.instructions).toContain('original')
+    expect(s.srv.seen[0].body.instructions).toContain(HIT.text)
+    expect(s.srv.seen[0].body.knowledge).toBeUndefined()
+    const denied = setup({ allowed: [], rounds: [] })
+    expect((await denied.post(body, route)).status).toBe(403)
+    expect(denied.srv.seen).toHaveLength(0)
   })
 })

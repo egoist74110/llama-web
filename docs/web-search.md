@@ -1,6 +1,6 @@
 # 网关联机搜索
 
-通过 `/v1/chat/completions` 转发时，模型调用 `web_search`。通常只传 `query`，让网关选来源。需要限制来源时才传 `backend`。如有阅读要求，先调用 `web_search_guide`。Desktop 的本地工具表不会列出网关转发时才加入的工具。
+通过 `/v1/chat/completions` 或 `/v1/responses` 转发时，模型调用 `web_search`。通常只传 `query`，让网关选来源。需要限制来源时才传 `backend`。如有阅读要求，先调用 `web_search_guide`。Desktop 的本地工具表不会列出网关转发时才加入的工具。
 
 | 来源 | backend | 查询示例 |
 |---|---|---|
