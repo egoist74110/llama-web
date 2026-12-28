@@ -5,7 +5,8 @@ import { videoOptions } from './video'
 import { existsSync } from 'node:fs'
 import { join } from 'node:path'
 import { buildLaunchArgs, cmdProgramMayExpand, formatCmdCommand, formatPosixCommand, groupArgs, groupValue, type ArgWarning, type BuildInput, type LaunchDefaults, type LaunchParams, type ParamOverrides, type ParamValue } from './args'
-import { deviceMissing, type DeviceList } from './devices'
+import { deviceMissing, type DeviceList, type parseLoadingModes } from './devices'
+import { readLoadingArgs } from './profile-loading'
 import { autoPick, comboKey, requiredDevices, resolveGpuSelection, type GpuChoice, type GpuGroup, type GpuSelection } from './gpu-group'
 import { comboWarnings, type ComboRecord } from './split-stats'
 import { installedDir } from './llamacpp'
@@ -40,6 +41,7 @@ export interface DeviceInfo {
   splitModes: readonly string[] | null
   flags?: ReadonlySet<string> | null
   cacheTypes?: readonly string[] | null
+  loadingModes?: ReturnType<typeof parseLoadingModes>
 }
 
 const CACHE_TYPE_FLAGS = new Set([
@@ -207,6 +209,10 @@ export interface LaunchPreview {
   video?: ReturnType<typeof videoOptions>
   /** The port is allocated at start; this is only the first port of the range. */
   port: number
+  loadingOptions?: {
+    modes: NonNullable<DeviceInfo['loadingModes']>
+    inherited: ReturnType<typeof readLoadingArgs>
+  }
 }
 
 /**
@@ -269,6 +275,9 @@ export function previewLaunch(input: PreviewInput): LaunchPreview {
     video: model.mmproj && exe && exists(exe) ? videoOptions(input.deviceInfo?.flags, built.args) : undefined,
     command: win ? formatCmdCommand(program, built.args) : formatPosixCommand(program, built.args),
     shell: win ? 'cmd' : 'posix', args: built.args,
+    ...(input.deviceInfo?.loadingModes && exe && exists(exe) ? {
+      loadingOptions: { modes: input.deviceInfo.loadingModes, inherited: readLoadingArgs(defaults.extraArgs) },
+    } : {}),
     ok: built.ok && !extra.some(w => w.severity === 'error'), warnings, effective: built.effective, requestedGpuLayers: built.requestedGpuLayers, missing, port, runtime, device: built.device,
   }
 }

@@ -123,6 +123,7 @@ const OTHER_ALIASES: string[][] = [
   ['--split-mode', '-sm'], ['--main-gpu', '-mg'], ['--override-tensor', '-ot'],
   ['--cont-batching', '-cb'], ['--no-cont-batching', '-nocb'],
   ['--cpu-moe', '-cmoe'], ['--n-cpu-moe', '-ncmoe'],
+  ['--load-mode', '-lm'], ['--lazy-mode', '-lzm'],
 ]
 
 const CANON = new Map<string, string>()
@@ -150,13 +151,15 @@ export class ArgsSyntaxError extends Error {
  * literal, double quotes group and allow `\"`. Other backslashes are kept literally so
  * Windows paths survive. Throws ArgsSyntaxError on an unterminated quote.
  */
-export function splitArgs(input: string): string[] {
+export function splitArgs(input: string, ranges?: Array<{ start: number, end: number }>): string[] {
   const out: string[] = []
   let cur = ''
   let has = false
   let quote: '"' | "'" | null = null
+  let start = 0
   for (let i = 0; i < input.length; i++) {
     const c = input[i]!
+    if (!has && !/\s/.test(c)) start = i
     if (quote === "'") {
       if (c === "'") quote = null
       else cur += c
@@ -170,14 +173,20 @@ export function splitArgs(input: string): string[] {
     } else if (c === '\\' && input[i + 1] === '"') {
       cur += '"'; has = true; i++
     } else if (/\s/.test(c)) {
-      if (has || cur) out.push(cur)
+      if (has || cur) {
+        out.push(cur)
+        ranges?.push({ start, end: i })
+      }
       cur = ''; has = false
     } else {
       cur += c; has = true
     }
   }
   if (quote) throw new ArgsSyntaxError(`Unterminated ${quote} quote`)
-  if (has || cur) out.push(cur)
+  if (has || cur) {
+    out.push(cur)
+    ranges?.push({ start, end: input.length })
+  }
   return out
 }
 

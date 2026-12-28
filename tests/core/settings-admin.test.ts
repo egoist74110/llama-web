@@ -28,6 +28,16 @@ function model(dirId: string, over: Partial<ModelConfig> = {}): ModelConfig {
 
 const models = (...m: ModelConfig[]): ModelsDoc => ({ ...defaultModels(), models: m })
 
+test('llama.cpp release channel defaults to stable on migration and validates settings patches', () => {
+  const migrated = SETTINGS_MIGRATIONS[14]!({ version: 14, llamacpp: { current: 'b100', autoUpdate: true } })
+  expect(migrated.llamacpp).toEqual({ current: 'b100', autoUpdate: true, releaseChannel: 'stable' })
+  const draft = defaultSettings()
+  applySettingsPatch(draft, { llamacpp: { releaseChannel: 'prerelease' } }, models())
+  expect(draft.llamacpp.releaseChannel).toBe('prerelease')
+  expect(() => applySettingsPatch(draft, { llamacpp: { releaseChannel: 'nightly', autoUpdate: true } }, models())).toThrow(SettingsError)
+  expect(draft.llamacpp.autoUpdate).toBe(false)
+})
+
 function codeOf(fn: () => unknown): string {
   try { fn() } catch (e) { return e instanceof SettingsError ? e.code : `other:${(e as Error).message}` }
   return 'none'

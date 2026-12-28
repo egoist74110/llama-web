@@ -30,6 +30,10 @@ watch(() => state.value?.llamacpp.secondary, load)
 
 const { doc: settingsDoc } = useSettings()
 const vulkanConfirmOpen = ref(false)
+const releaseChannels = computed(() => [
+  { value: 'stable' as const, label: s.stableChannel },
+  { value: 'prerelease' as const, label: s.prereleaseChannel },
+])
 
 function onDownloadClick() {
   const isVulkan = settingsDoc.value?.acceleration.active === 'vulkan'
@@ -41,15 +45,16 @@ function onDownloadClick() {
   void act('download')
 }
 
-async function act(action: 'check' | 'prefs' | 'download', autoUpdate?: boolean) {
+async function act(action: 'check' | 'prefs' | 'download' | 'channel', value?: boolean | LlamacppDoc['releaseChannel']) {
   if (busy.value || (action !== 'prefs' && working.value)) return
   busy.value = true
   try {
-    if (action === 'prefs') {
-      await $fetch('/api/settings', { method: 'POST', body: { llamacpp: { autoUpdate } } })
-    } else {
-      await $fetch(`/api/llamacpp/${action}`, { method: 'POST', body: {} })
+    if (action === 'prefs' || action === 'channel') {
+      const llamacpp = action === 'prefs' ? { autoUpdate: value } : { releaseChannel: value }
+      await $fetch('/api/settings', { method: 'POST', body: { llamacpp } })
+      if (action === 'channel') await load()
     }
+    if (action !== 'prefs') await $fetch(`/api/llamacpp/${action === 'channel' ? 'check' : action}`, { method: 'POST', body: {} })
     await load()
     emit('changed')
   } catch (e) {
@@ -71,6 +76,17 @@ async function act(action: 'check' | 'prefs' | 'download', autoUpdate?: boolean)
       </UButton>
     </div>
     <p class="text-xs text-muted">{{ s.hint }}</p>
+    <div class="flex flex-wrap items-center gap-x-3 gap-y-2">
+      <span class="text-sm text-default">{{ s.releaseChannel }}</span>
+      <USelect
+        :model-value="doc.releaseChannel"
+        :items="releaseChannels"
+        :aria-label="s.releaseChannel"
+        :disabled="busy || working"
+        size="sm"
+        @update:model-value="act('channel', $event)"
+      />
+    </div>
     <div v-if="check?.state === 'checked'" class="flex flex-wrap items-center gap-2 text-sm">
       <span>{{ fmt(check.available ? s.available : s.latest, { tag: shownTag }) }}</span>
       <ULink :to="check.url" target="_blank" class="text-xs text-primary">{{ s.release }}</ULink>

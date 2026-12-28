@@ -33,6 +33,11 @@ export function fakeGithub(o: FakeOpts = {}) {
     calls.push(url)
     if (o.fail && url.includes(o.fail)) throw new Error('offline')
     if (url.endsWith('/releases/latest')) return Response.json({ tag_name: o.latestTag, assets: [{ name: 'nightly-tag.txt', browser_download_url: 'https://dl.test/nightly-tag.txt' }] })
+    if (url.endsWith('/releases?per_page=10')) return Response.json([
+      { tag_name: 'v1.0.0', prerelease: false, draft: false, assets: [] },
+      { tag_name: 'b99999', prerelease: true, draft: false, assets: [] },
+      { tag_name: tag, prerelease: true, draft: false, assets: [binName, dllName].filter(n => !o.omit?.includes(n)).map(asset) },
+    ])
     if (url === 'https://dl.test/nightly-tag.txt') return new Response(`${tag}\n`)
     if (url.endsWith(`/releases/tags/${tag}`)) return Response.json({ assets: [binName, dllName].filter(n => !o.omit?.includes(n)).map(asset) })
     const name = url.replace('https://dl.test/', '')

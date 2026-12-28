@@ -7,6 +7,7 @@ import type { Profile, VideoPreprocess } from '~~/server/core/config'
 import type { LaunchPreview } from '~~/server/core/launch'
 import type { ParamField } from '~/composables/useParamFields'
 import { MTP_DEFAULT_N, mtpValid, readMtp, type MtpInput } from '~~/server/core/mtp'
+import { editLoadingArgs, LAZY_MODES, LOAD_MODES, readLoadingArgs, selectLoadMode, usesMmap } from '~~/server/core/profile-loading'
 import type { FileRef } from '~~/server/core/types'
 import { displayThinkingLimit, thinkingBudget, validThinkingLimit } from '~~/server/core/thinking-limit'
 import { saveNeedsConfirm, type CheckDoc } from '~/utils/memory-check'
@@ -38,7 +39,9 @@ const emit = defineEmits<{ save: [form: object, restart: boolean], dirty: [boole
 
 const edit = t.models.edit
 const rd = edit.rd
+const loading = edit.form.loading
 const ui = usePlatformUi()
+const { state: live } = useLive()
 const { doc: runtimeDoc, rows: runtimeRows, load: loadRuntimes } = useRuntimeDoc()
 const devices = useDevices()
 
@@ -182,7 +185,9 @@ watch([effectiveRuntime, () => props.active, () => ui.value.hasGpu], () => {
 const deviceNote = computed(() => (devices.failedOf(effectiveRuntime.value) ? rd.listFailed : devices.viewOf(effectiveRuntime.value)?.source === 'nvidia-smi' ? rd.listFromSmi : ''))
 const cpuMulti = computed(() => !!devices.viewOf(effectiveRuntime.value)?.cpu.multi)
 const advancedOpen = computed(() => cpuMulti.value || CPU_FIELDS.some(f => state.rows[f.key].mode !== 'inherit'))
-const moreOpen = computed(() => MORE_FIELDS.some(f => state.rows[f.key].mode !== 'inherit'))
+const loadingArgs = computed(() => readLoadingArgs(state.extraArgs))
+const moreOpen = computed(() => MORE_FIELDS.some(f => state.rows[f.key].mode !== 'inherit')
+  || !!loadingArgs.value?.loadMode || !!loadingArgs.value?.lazyMode)
 // Page order: the few common settings and MTP first, then chat template and build / device, then the rest.
 const blocks = {
   common: { id: 'common', fields: COMMON_FIELDS },
@@ -198,20 +203,61 @@ const layout: Step[] = [step('common-head'), blocks.common, step('mtp'), step('t
 const preview = ref<LaunchPreview | null>(null)
 const previewError = ref('')
 const previewing = ref(false)
+const loadingKey = computed(() => JSON.stringify([
+  effectiveRuntime.value, live.value?.llamacpp.current, live.value?.llamacpp.secondary?.current,
+]))
+const previewLoadingKey = ref('')
+const loadingOptions = computed(() => previewLoadingKey.value === loadingKey.value ? preview.value?.loadingOptions : undefined)
+const mmap = computed(() => usesMmap(loadingArgs.value?.loadMode || loadingOptions.value?.inherited?.loadMode))
+
+function loadingItems(key: 'loadMode' | 'lazyMode') {
+  const values = key === 'loadMode' ? LOAD_MODES : LAZY_MODES
+  const labels = loading[key].options as Record<string, string>
+  const inherited = loadingOptions.value?.inherited?.[key]
+  const selected = loadingArgs.value?.[key]
+  return [
+    {
+      value: '',
+      label: inherited ? fmt(loading.inheritValue, { value: labels[inherited] ?? inherited }) : edit.form.inherit,
+      disabled: key === 'lazyMode' && (inherited === 'on' || inherited === 'auto') && !mmap.value,
+    },
+    ...[...new Set([...values, ...(selected ? [selected] : [])])].map(value => ({
+      value,
+      label: labels[value] ?? value,
+      disabled: !loadingOptions.value?.modes[key].includes(value) || (key === 'lazyMode' && value !== 'off' && !mmap.value),
+    })),
+  ]
+}
+
+function setLoadMode(value: typeof LOAD_MODES[number] | '') {
+  const options = loadingOptions.value
+  if (!loadingArgs.value || !options || !loadingItems('loadMode').some(item => item.value === value && !item.disabled)) return
+  state.extraArgs = selectLoadMode(state.extraArgs, value, options.inherited, options.modes.lazyMode.includes('off'))
+}
+
+function setLazyMode(value: typeof LAZY_MODES[number] | '') {
+  if (!loadingArgs.value || !loadingOptions.value || !loadingItems('lazyMode').some(item => item.value === value && !item.disabled)) return
+  state.extraArgs = editLoadingArgs(state.extraArgs, { lazyMode: value })
+}
+
 let seq = 0
 let timer: ReturnType<typeof setTimeout> | undefined
 
 async function refreshPreview() {
   const mine = ++seq
+  const key = loadingKey.value
   previewing.value = true
   try {
     const r = await $fetch<LaunchPreview>(`/api/models/${encodeURIComponent(props.modelId)}/preview`, {
       method: 'POST', body: { profile: props.name, form: toForm(), files: props.files },
     })
-    if (mine === seq) { preview.value = r; previewError.value = '' }
+    if (mine === seq) { preview.value = r; previewLoadingKey.value = key; previewError.value = '' }
   } catch (e) {
     const err = e as { data?: { message?: string }, message?: string }
-    if (mine === seq) previewError.value = err.data?.message ?? err.message ?? t.models.edit.preview.failed
+    if (mine === seq) {
+      previewLoadingKey.value = ''
+      previewError.value = err.data?.message ?? err.message ?? t.models.edit.preview.failed
+    }
   } finally {
     if (mine === seq) { previewing.value = false; videoPending.value = false }
   }
@@ -253,7 +299,7 @@ function schedule() {
   if (!props.active || invalidKeys.value.length || gpuInvalid.value || mtpInvalid.value || limitInvalid.value) return
   timer = setTimeout(() => { void refreshPreview(); void refreshCheck() }, 250)
 }
-watch([() => JSON.stringify(state), () => JSON.stringify(props.files), () => props.active, () => props.templates.join('\n')], schedule, { immediate: true })
+watch([() => JSON.stringify(state), () => JSON.stringify(props.files), () => props.active, () => props.templates.join('\n'), loadingKey], schedule, { immediate: true })
 onBeforeUnmount(() => { clearTimeout(timer); seq++; checkSeq++ })
 
 // A risky / not fitting estimate asks before the save goes out (never refuses it); the answer is read again right now.
@@ -407,6 +453,26 @@ const globalExtra = computed(() => props.defaults.extraArgs?.trim())
               </ThinkingLimit>
               <p v-if="f.key === 'reasoning' && !thinkingEnabled && limitInvalid" class="w-full text-xs text-error">{{ t.models.thinkingLimit.hiddenInvalid }}</p>
             </div>
+            <template v-if="b.id === 'more'">
+              <div v-for="key in (['loadMode', 'lazyMode'] as const)" :key="key" class="flex flex-wrap items-center justify-between gap-x-4 gap-y-2 py-3">
+                <div class="min-w-0 flex-1 basis-56">
+                  <p class="text-sm text-default">{{ loading[key].label }}</p>
+                  <p class="text-xs text-muted">{{ loading[key].hint }}</p>
+                  <p v-if="loadingOptions && !loadingOptions.modes[key].length" class="text-xs text-muted">{{ loading.unsupported }}</p>
+                  <p v-else-if="loadingOptions && loadingArgs?.[key] && !loadingOptions.modes[key].includes(loadingArgs[key])" class="text-xs text-warning">{{ loading.unsupportedValue }}</p>
+                </div>
+                <USelect
+                  :model-value="loadingArgs?.[key] ?? ''"
+                  :items="loadingItems(key)"
+                  :disabled="!loadingArgs || !loadingOptions || (!loadingOptions.modes[key].length && !loadingArgs[key])"
+                  :aria-label="loading[key].label"
+                  size="sm"
+                  class="w-full sm:w-60"
+                  @update:model-value="key === 'loadMode' ? setLoadMode($event as Parameters<typeof setLoadMode>[0]) : setLazyMode($event as Parameters<typeof setLazyMode>[0])"
+                />
+              </div>
+              <p v-if="!loadingOptions" class="py-2 text-xs text-muted">{{ loading.unknown }}</p>
+            </template>
           </div>
         </component>
       </div>

@@ -14,7 +14,7 @@ import { targetKey } from './platform'
 import { UpdateCheckStore } from './update-check'
 import {
   clearLeftovers, installBuild, installedDir, listInstalled, resolveLatest, RuntimeError, STABLE_TAG_RE, versionsDir,
-  type InstallOptions, type NetOptions, type RuntimeStatus,
+  type InstallOptions, type NetOptions, type ReleaseChannel, type RuntimeStatus,
 } from './llamacpp'
 import { NetworkAccess, STANDALONE_NETWORK, type DigestSource } from './net'
 import { mirrorById, mirrorHelps, type Mirror } from './mirrors'
@@ -40,6 +40,7 @@ export interface LlamacppDoc {
   versions: VersionView[]
   rollback: string | null
   autoUpdate: boolean
+  releaseChannel: ReleaseChannel
   keepVersions: number
   check: RuntimeCheck
   /** The other official channel of a Windows host (CPU beside CUDA, or the reverse); null when there is none. */
@@ -63,7 +64,7 @@ export interface UpdaterOptions extends Pick<InstallOptions, 'fetch' | 'extract'
   dataDir: string
   now?(): number
   /** settings.llamacpp of this updater's channel (`current` is that channel's version), read fresh each time. */
-  llamacpp(): { cudaRuntime: string, current: string, keepVersions: number, autoUpdate: boolean }
+  llamacpp(): { cudaRuntime: string, current: string, keepVersions: number, autoUpdate: boolean, releaseChannel?: ReleaseChannel }
   setCurrent(tag: string): void
   customRuntime?(ref: string): { label: string } | undefined
   useCustom?(ref: string): void
@@ -116,7 +117,8 @@ export class Updater {
   private running: Promise<RuntimeStatus> | null = null
   private abort = new AbortController()
   private readonly checks: UpdateCheckStore
-  private readonly checkKey: string
+  private readonly baseCheckKey: string
+  private viewKey = ''
   private checkView: RuntimeCheck = { state: 'idle' }
   private timer: ReturnType<typeof setTimeout> | null = null
 
@@ -124,8 +126,21 @@ export class Updater {
     this.network = opts.network ?? new NetworkAccess({ settings: () => STANDALONE_NETWORK, customMirror: opts.customMirror, fetch: opts.fetch })
     this.installed = listInstalled(opts.dataDir, opts.platform, opts.target)
     this.checks = new UpdateCheckStore(opts.dataDir)
-    this.checkKey = `llamacpp:${opts.target ? targetKey(opts.target) : opts.platform ?? process.platform}`
-    const record = this.checks.get(this.checkKey)
+    this.baseCheckKey = `llamacpp:${opts.target ? targetKey(opts.target) : opts.platform ?? process.platform}`
+    this.restoreCheck(this.checkKey)
+  }
+
+  private get checkKey(): string {
+    return this.opts.llamacpp().releaseChannel === 'prerelease' ? `${this.baseCheckKey}:prerelease` : this.baseCheckKey
+  }
+
+  private restoreCheck(key: string): void {
+    if (this.viewKey === key) return
+    this.viewKey = key
+    this.checkView = { state: 'idle' }
+    this.assets = []
+    this.digestSource = undefined
+    const record = this.checks.get(key)
     const saved = record?.result as { tag?: string, stable?: unknown, code?: string, detail?: string, digestSource?: DigestSource, assets?: Array<{ name: string, url: string }> } | null
     if (saved?.digestSource === 'github' || saved?.digestSource === 'mirror') this.digestSource = saved.digestSource
     if (Array.isArray(saved?.assets)) this.assets = saved.assets.filter(a => typeof a.name === 'string' && a.url?.startsWith('https://github.com/ggml-org/llama.cpp/releases/download/'))
@@ -140,6 +155,8 @@ export class Updater {
   }
 
   getUpdateCheck(): RuntimeCheck {
+    if (this.running && this.viewKey !== this.checkKey) return { state: 'idle' }
+    this.restoreCheck(this.checkKey)
     return this.checkView.state === 'checked' ? { ...this.checkView, available: this.checkView.tag !== this.opts.llamacpp().current } : this.checkView
   }
 
@@ -251,7 +268,10 @@ export class Updater {
 
   /** Startup check (single flight). Never throws: failures end in an `error` status. */
   run(opts: { force?: boolean, manual?: boolean, mirror?: string } = {}): Promise<RuntimeStatus> {
-    this.running ??= this.check(opts.force === true, opts.manual === true, opts.mirror ? mirrorById(opts.mirror, this.opts.customMirror?.()) : null).finally(() => { this.running = null; this.scheduleChecks() })
+    const key = this.checkKey
+    if (this.running && this.viewKey !== key) return this.running.then(() => this.run(opts))
+    this.restoreCheck(key)
+    this.running ??= this.check(key, opts.force === true, opts.manual === true, opts.mirror ? mirrorById(opts.mirror, this.opts.customMirror?.()) : null).finally(() => { this.running = null; this.scheduleChecks() })
     return this.running
   }
 
@@ -264,7 +284,7 @@ export class Updater {
   }
 
   /** `force`: an explicit download bypasses the automatic-check cooldown and autoUpdate switch. */
-  private async check(force: boolean, manual: boolean, mirror: Mirror | null = null): Promise<RuntimeStatus> {
+  private async check(key: string, force: boolean, manual: boolean, mirror: Mirror | null = null): Promise<RuntimeStatus> {
     const { dataDir, platform } = this.opts
     clearLeftovers(dataDir, this.opts.target)
     const installed = this.refresh()
@@ -279,15 +299,15 @@ export class Updater {
     try {
       const at = (this.opts.now ?? Date.now)()
       // Nothing installed and automatic installs on: the cooldown must not leave the user without a runtime.
-      if (!force && !manual && this.checks.remaining(this.checkKey, at) > 0 && (current || !this.opts.llamacpp().autoUpdate)) {
+      if (!force && !manual && this.checks.remaining(key, at) > 0 && (current || !this.opts.llamacpp().autoUpdate)) {
         this.safePrune()
-        const result = this.checks.get(this.checkKey)?.result as Partial<RuntimeStatus> | null
+        const result = this.checks.get(key)?.result as Partial<RuntimeStatus> | null
         if (!current && result?.state === 'error' && typeof result.code === 'string' && typeof result.detail === 'string') {
           return this.set({ state: 'error', code: result.code, detail: result.detail, using: current || null })
         }
         return this.set(current ? { state: 'ready', tag: current, note: 'cached' } : { state: 'disabled' })
       }
-      this.checks.save(this.checkKey, at)
+      this.checks.save(key, at)
       this.checkView = { state: 'checking' }
       if (this.opts.selectionError) throw new RuntimeError('asset-missing', t.llamacpp.chooseAcceleration)
       this.digestSource = undefined
@@ -295,11 +315,12 @@ export class Updater {
       // Explicit mirror choice is per action; persistent consent is read by the shared network layer.
       const fetchFn = this.network.source(mirror?.id)
       const net: NetOptions = { ...this.opts.net, signal: this.abort.signal }
-      const latest = await resolveLatest(fetchFn, cfg.cudaRuntime, platform, net, this.opts.target, this.opts.cudaLimits?.())
+      const latest = await resolveLatest(fetchFn, cfg.cudaRuntime, platform, net, this.opts.target, this.opts.cudaLimits?.(), cfg.releaseChannel)
       this.digestSource = latest.digestSource
       this.assets = [latest.bin, latest.cudart].filter(a => !!a).map(a => ({ name: a!.name, url: a!.browser_download_url }))
       this.checked(latest.tag, at, latest.stable)
-      this.checks.save(this.checkKey, at, { tag: latest.tag, stable: latest.stable, assets: this.assets, digestSource: this.digestSource })
+      this.checks.save(key, at, { tag: latest.tag, stable: latest.stable, assets: this.assets, digestSource: this.digestSource })
+      if (key !== this.checkKey) return this.currentStatus()
       if (!force && (!this.opts.llamacpp().autoUpdate || manual)) {
         this.safePrune()
         const now = this.opts.llamacpp().current
@@ -317,6 +338,7 @@ export class Updater {
         onStep: (step, detail) => this.set({ state: 'working', step, detail, tag: latest.tag }),
       })
       const installedNow = this.refresh()
+      if (key !== this.checkKey) return this.currentStatus()
       const now = this.opts.llamacpp().current
       // Switched by hand while downloading: keep that choice, the new version is just installed.
       const picked = now !== before && (installedNow.includes(now) || now.startsWith('custom:'))
@@ -335,12 +357,18 @@ export class Updater {
       const detail = e instanceof RuntimeError ? (e.detail ?? e.message) : (e as Error).message
       this.checkView = { state: 'error', at: (this.opts.now ?? Date.now)(), code, detail }
       try {
-        const at = this.checks.get(this.checkKey)?.at ?? (this.opts.now ?? Date.now)()
-        this.checks.save(this.checkKey, at, { state: 'error', code, detail, assets: this.assets })
+        const at = this.checks.get(key)?.at ?? (this.opts.now ?? Date.now)()
+        this.checks.save(key, at, { state: 'error', code, detail, assets: this.assets })
       } catch { /* Preserve the original failure if saving its result also fails. */ }
+      if (key !== this.checkKey) return this.currentStatus()
       const offer = (force || manual) && this.network.sourceMode === 'ask' && mirrorHelps(code) ? (force ? 'download' as const : 'check' as const) : undefined
       return this.set({ state: 'error', code, detail, using: usable, ...(offer ? { offer } : {}) })
     }
+  }
+
+  private currentStatus(): RuntimeStatus {
+    const tag = this.opts.llamacpp().current
+    return this.set(tag ? { state: 'ready', tag, note: 'cached' } : { state: 'disabled' })
   }
 
   private safePrune(): void {

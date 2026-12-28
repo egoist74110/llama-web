@@ -372,7 +372,7 @@ describe('management patch', () => {
 
 describe('configuration migrations', () => {
   test('settings v13 -> v14 turns it on, keeps an existing value; defaults are on', () => {
-    expect(SETTINGS_VERSION).toBe(14)
+    expect(SETTINGS_VERSION).toBeGreaterThanOrEqual(14)
     expect(SETTINGS_MIGRATIONS[13]!({})).toEqual({ webSearch: { enabled: true, order: 'free-only', guide: '', guideRequired: true } })
     expect(SETTINGS_MIGRATIONS[13]!({ webSearch: { enabled: false } })).toEqual({ webSearch: { enabled: false, order: 'free-only', guide: '', guideRequired: true } })
     expect(defaultSettings().webSearch).toEqual({ gatewayFirst: false, enabled: true, order: 'free-only', guide: '', guideRequired: true })

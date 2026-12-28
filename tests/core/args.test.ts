@@ -3,6 +3,7 @@ import {
   buildLaunchArgs, canonicalFlag, cmdProgramMayExpand, DEFAULT_LAUNCH_DEFAULTS, formatCmdCommand, formatCommand, groupArgs,
   mergeParams, quoteCmdArg, splitArgs, type BuildInput, type LaunchDefaults,
 } from '../../server/core/args'
+import { editLoadingArgs, readLoadingArgs, selectLoadMode } from '../../server/core/profile-loading'
 
 const defaults = (over: Partial<LaunchDefaults> = {}): LaunchDefaults => ({ ...DEFAULT_LAUNCH_DEFAULTS, extraArgs: '', ...over })
 
@@ -29,6 +30,20 @@ test('splitArgs handles quotes, empty args, and Windows paths', () => {
 test('splitArgs rejects unterminated quotes', () => {
   expect(() => splitArgs('--a "oops')).toThrow('Unterminated')
   expect(() => splitArgs("--a 'oops")).toThrow('Unterminated')
+})
+
+test('profile loading controls read existing aliases and change only the selected arguments', () => {
+  const original = `-lm mlock\n--chat-template 'a "quoted" name'\n--load-mode=mmap\n-lzm on --spec-draft-ngl 999`
+  expect(readLoadingArgs(original)).toEqual({ loadMode: 'mmap', lazyMode: 'on' })
+  const edited = selectLoadMode(original, 'mlock', null, true)
+  expect(edited).toContain(`--chat-template 'a "quoted" name'`)
+  expect(edited).toContain('--spec-draft-ngl 999')
+  expect(readLoadingArgs(edited)).toEqual({ loadMode: 'mlock', lazyMode: 'off' })
+  expect(readLoadingArgs(selectLoadMode(original, 'mmap+mlock', null, true))?.lazyMode).toBe('on')
+  expect(readLoadingArgs(selectLoadMode(original, '', { loadMode: 'mmap', lazyMode: '' }, true))).toEqual({ loadMode: '', lazyMode: 'on' })
+  expect(editLoadingArgs('--prompt "broken', { loadMode: 'mmap' })).toBe('--prompt "broken')
+  expect(canonicalFlag('-lm')).toBe('--load-mode')
+  expect(canonicalFlag('-lzm')).toBe('--lazy-mode')
 })
 
 test('groupArgs attaches values to flags and treats negative numbers as values', () => {

@@ -295,7 +295,7 @@ export interface SettingsPatch {
   video?: unknown
   server?: unknown
   public?: unknown
-  /** Runtime preferences: autoUpdate, and acceleration (takes effect after restart). */
+  /** Runtime preferences: autoUpdate, releaseChannel, and acceleration (takes effect after restart). */
   llamacpp?: unknown
   /** Own mirror prefix: { custom: string }. */
   network?: unknown
@@ -325,14 +325,16 @@ export function applySettingsPatch(draft: Settings, patch: unknown, models: Mode
   if (p.public !== undefined) applyPublic(draft, p.public)
   if (p.llamacpp !== undefined) {
     const raw = p.llamacpp
-    if (!isObj(raw) || !Object.keys(raw).length || Object.keys(raw).some(k => k !== 'autoUpdate' && k !== 'acceleration')) throw new SettingsError('bad-request')
+    if (!isObj(raw) || !Object.keys(raw).length || Object.keys(raw).some(k => !['autoUpdate', 'acceleration', 'releaseChannel'].includes(k))) throw new SettingsError('bad-request')
     const updateAuto = Object.hasOwn(raw, 'autoUpdate')
     const updateAccel = Object.hasOwn(raw, 'acceleration')
     if (updateAuto && typeof raw.autoUpdate !== 'boolean') throw new SettingsError('bad-request')
     if (updateAccel && !accelerationOptions(host, draft.llamacpp.acceleration).includes(raw.acceleration as Acceleration)) throw new SettingsError('bad-acceleration')
-    // Validate both fields before changing either; the store persists the whole patch atomically.
+    const releaseChannel = raw.releaseChannel
+    if (Object.hasOwn(raw, 'releaseChannel') && releaseChannel !== 'stable' && releaseChannel !== 'prerelease') throw new SettingsError('bad-request')
     if (updateAuto) draft.llamacpp.autoUpdate = raw.autoUpdate as boolean
     if (updateAccel) draft.llamacpp.acceleration = raw.acceleration as Acceleration
+    if (releaseChannel === 'stable' || releaseChannel === 'prerelease') draft.llamacpp.releaseChannel = releaseChannel
   }
   if (p.network !== undefined) {
     const raw = p.network

@@ -3,7 +3,7 @@ import { spawn } from 'node:child_process'
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { versionsDir, type RuntimeStatus } from '../../server/core/llamacpp'
+import { versionsDir, type ReleaseChannel, type RuntimeStatus } from '../../server/core/llamacpp'
 import { UpdateCheckStore } from '../../server/core/update-check'
 import { pruneCandidates, UpdateError, Updater, versionOfExe, type PruneResult } from '../../server/core/updater'
 import { EXE, fakeExtract, fakeGithub, sha, type FakeOpts } from '../fixtures/fake-github'
@@ -25,8 +25,8 @@ function install(...tags: string[]) {
 }
 const entries = () => readdirSync(versionsDir(data)).sort()
 
-function setup(o: { current?: string, autoUpdate?: boolean, keep?: number, used?: string[], gh?: FakeOpts, now?: () => number } = {}) {
-  const cfg = { cudaRuntime: '13.3', current: o.current ?? '', keepVersions: o.keep ?? 2, autoUpdate: o.autoUpdate ?? true }
+function setup(o: { current?: string, autoUpdate?: boolean, keep?: number, used?: string[], gh?: FakeOpts, now?: () => number, releaseChannel?: ReleaseChannel } = {}) {
+  const cfg = { cudaRuntime: '13.3', current: o.current ?? '', keepVersions: o.keep ?? 2, autoUpdate: o.autoUpdate ?? true, releaseChannel: o.releaseChannel ?? 'stable' }
   const gh = fakeGithub(o.gh)
   const statuses: RuntimeStatus[] = []
   const prunes: PruneResult[] = []
@@ -51,6 +51,38 @@ test('nothing installed, auto update off: daily metadata check without download'
   expect(gh.downloads()).toEqual([])
   expect(u.getUpdateCheck()).toMatchObject({ state: 'checked', available: true })
   await u.stop()
+})
+
+test('prerelease uses its own check history and installs the newest compatible official build', async () => {
+  install('b100')
+  const { u, cfg, gh } = setup({ current: 'b100', gh: { tag: 'b300', latestTag: 'v1.0.0' } })
+  await u.run({ manual: true })
+  expect(u.getUpdateCheck()).toMatchObject({ tag: 'b300', stable: 'v1.0.0' })
+  cfg.releaseChannel = 'prerelease'
+  expect(u.getUpdateCheck()).toEqual({ state: 'idle' })
+  await u.run({ manual: true })
+  expect(gh.downloads()).toEqual([])
+  expect(u.getUpdateCheck()).toMatchObject({ tag: 'b300', available: true })
+  expect(u.getUpdateCheck()).not.toHaveProperty('stable')
+  await u.run({ force: true })
+  expect(cfg.current).toBe('b300')
+  expect(gh.downloads()).toHaveLength(2)
+  const restarted = setup({ current: 'b300', releaseChannel: 'prerelease' })
+  expect(restarted.u.getUpdateCheck()).toMatchObject({ tag: 'b300', available: false })
+  restarted.cfg.releaseChannel = 'stable'
+  expect(restarted.u.getUpdateCheck()).toMatchObject({ tag: 'b300', stable: 'v1.0.0' })
+})
+
+test('switching away during an official prerelease download keeps the previous runtime current', async () => {
+  install('b100')
+  const { u, cfg } = setup({ current: 'b100', releaseChannel: 'prerelease', gh: {
+    tag: 'b300',
+    onDownload: () => { cfg.releaseChannel = 'stable' },
+  } })
+  await u.run({ force: true })
+  expect(cfg.current).toBe('b100')
+  expect(u.getUpdateCheck()).toEqual({ state: 'idle' })
+  expect(u.versions()).toContainEqual({ tag: 'b300', inUse: false, current: false })
 })
 
 test('automatic checks survive restart and wait 24 hours, including failed attempts', async () => {

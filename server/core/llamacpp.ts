@@ -12,12 +12,13 @@ import { checkExtractedTree, extractArchive, type ArchiveOptions } from './archi
 import { pickCuda, type CudaLimits } from './cuda'
 import { freeBytes, neededBytes } from './disk-space'
 import { STANDALONE_NETWORK, NetworkAccess, canMirror, officialFirst, sourceFailed, type DigestSource } from './net'
-import { apiFallbackCode, fetchExpandedAssets, fillAssetDigests } from './github-feed'
+import { apiFallbackCode, fetchExpandedAssets, fetchReleasesAtom, fillAssetDigests } from './github-feed'
 import { legacyWindows, targetKey, type RuntimeTarget } from './platform'
 
 const REPO = 'ggml-org/llama.cpp'
 const TAG_RE = /^b\d+$/
 export const STABLE_TAG_RE = /^v\d+\.\d+\.\d+$/
+export type ReleaseChannel = 'stable' | 'prerelease'
 
 export type RuntimeErrorCode =
   | 'network' | 'rate-limited' | 'http' | 'no-nightly-tag' | 'bad-tag' | 'asset-missing' | 'no-digest' | 'digest-mismatch' | 'extract-failed' | 'extract-too-large' | 'no-server-exe' | 'no-compatible-cuda' | 'disk-space'
@@ -211,24 +212,64 @@ async function resolveViaWeb(fetchFn: FetchFn, net: NetOptions): Promise<BuildMe
   return { tag, assets: await fetchExpandedAssets(fetchFn, REPO, tag, net) }
 }
 
+async function resolvePrereleaseViaApi(fetchFn: FetchFn, net: NetOptions): Promise<BuildMetadata[]> {
+  const releases = await getBody(fetchFn, `https://api.github.com/repos/${REPO}/releases?per_page=10`, 'json', net) as
+    Array<{ tag_name: string, prerelease: boolean, draft: boolean, assets: ReleaseAsset[] }>
+  return releases.filter(r => r.prerelease && !r.draft && TAG_RE.test(r.tag_name))
+    .map(r => ({ tag: r.tag_name, assets: r.assets }))
+}
+
+/** The Atom feed has no prerelease flag. The official repository publishes numbered builds as prereleases. */
+async function* resolvePrereleaseViaWeb(fetchFn: FetchFn, net: NetOptions): AsyncGenerator<BuildMetadata> {
+  const tags = (await fetchReleasesAtom(fetchFn, REPO, net)).map(r => r.tag_name)
+    .filter((tag): tag is string => typeof tag === 'string' && TAG_RE.test(tag))
+  for (const tag of tags.slice(0, 10)) {
+    yield { tag, assets: await fetchExpandedAssets(fetchFn, REPO, tag, net) }
+  }
+}
+
+async function findCompatiblePrerelease(
+  releases: Iterable<BuildMetadata> | AsyncIterable<BuildMetadata>,
+  select: (build: BuildMetadata) => LatestBuild,
+): Promise<BuildMetadata> {
+  for await (const build of releases) {
+    try {
+      select(build)
+      return build
+    } catch (e) {
+      if (!(e instanceof RuntimeError) || e.code !== 'asset-missing') throw e
+    }
+  }
+  throw new RuntimeError('asset-missing', 'No compatible official prerelease in the recent releases')
+}
+
 /**
  * The official "latest" release only carries a pointer (nightly-tag.txt) to the newest binary
  * build; resolve it, then pick that build's CUDA assets.
  */
-export async function resolveLatest(fetchFn: FetchFn, cudaRuntime: string, platform = process.platform, net: NetOptions = {}, target?: RuntimeTarget, limits?: CudaLimits | null): Promise<LatestBuild> {
+export async function resolveLatest(fetchFn: FetchFn, cudaRuntime: string, platform = process.platform, net: NetOptions = {}, target?: RuntimeTarget, limits?: CudaLimits | null, releaseChannel: ReleaseChannel = 'stable'): Promise<LatestBuild> {
   const metadata = await officialFirst(fetchFn, async f => {
+    const select = (found: BuildMetadata) => selectBuild(found, cudaRuntime, platform, target, limits)
     let found: BuildMetadata
-    try { found = await resolveViaApi(f, net) }
+    try {
+      found = releaseChannel === 'prerelease'
+        ? await findCompatiblePrerelease(await resolvePrereleaseViaApi(f, net), select)
+        : await resolveViaApi(f, net)
+    }
     catch (e) {
       if (!(e instanceof RuntimeError) || !(apiFallbackCode(e) || e.code === 'network' && canMirror(fetchFn)) || net.signal?.aborted) throw e
-      try { found = await resolveViaWeb(f, net) } catch { throw e }
+      try {
+        found = releaseChannel === 'prerelease'
+          ? await findCompatiblePrerelease(resolvePrereleaseViaWeb(f, net), select)
+          : await resolveViaWeb(f, net)
+      } catch { throw e }
     }
     try {
-      let build = selectBuild(found, cudaRuntime, platform, target, limits)
+      let build = select(found)
       const hasDigest = (a: ReleaseAsset | undefined) => !a || /^sha256:[0-9a-f]{64}$/i.test(a.digest ?? '')
       if (!hasDigest(build.bin) || !hasDigest(build.cudart)) {
         found.assets = await fillAssetDigests(f, REPO, found.tag, found.assets, net)
-        build = selectBuild(found, cudaRuntime, platform, target, limits)
+        build = select(found)
         if (!hasDigest(build.bin) || !hasDigest(build.cudart)) throw new RuntimeError('no-digest', 'Release asset has no SHA-256 digest')
       }
       return { ...build, ...(found.stable ? { stable: found.stable } : {}) }

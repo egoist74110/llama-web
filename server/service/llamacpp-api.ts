@@ -9,14 +9,14 @@ import { getContext } from './context'
 
 export function describeLlamacpp(): LlamacppDoc {
   const ctx = getContext()
-  const { autoUpdate, keepVersions } = ctx.getSettings().llamacpp
+  const { autoUpdate, keepVersions, releaseChannel } = ctx.getSettings().llamacpp
   const current = currentTagFor(ctx.getSettings(), ctx.platform, ctx.runtimeTarget.acceleration)
   ctx.updater.refresh()
   const sec = ctx.secondary
   sec?.updater.refresh()
   return {
     current, status: ctx.updater.getStatus(), versions: ctx.updater.versions(), rollback: ctx.updater.rollbackTarget(),
-    autoUpdate, keepVersions: Math.max(2, Math.floor(keepVersions) || 2), check: ctx.updater.getUpdateCheck(),
+    autoUpdate, releaseChannel, keepVersions: Math.max(2, Math.floor(keepVersions) || 2), check: ctx.updater.getUpdateCheck(),
     runtimes: ctx.runtimes.list(),
     secondary: sec ? { accel: sec.accel, current: sec.current(), status: sec.updater.getStatus(), versions: sec.updater.versions(), check: sec.updater.getUpdateCheck() } : null,
   }

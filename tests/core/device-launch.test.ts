@@ -235,6 +235,21 @@ describe('previewLaunch device', () => {
     expect(r.device).toBe('auto')
     expect(r.command).not.toContain('--device')
   })
+  test('preview reports loading modes for the resolved runtime and keeps profile loading flags in the command', () => {
+    const base = input(null)
+    const devices = { source: 'unavailable' as const, gpus: [] }
+    const legacy = { devices, splitModes: null, loadingModes: { loadMode: ['auto', 'mmap'], lazyMode: [] } }
+    base.settings.defaults.extraArgs = '--load-mode mlock'
+    expect(previewLaunch({ ...base, deviceInfo: legacy }).loadingOptions).toEqual({
+      modes: legacy.loadingModes, inherited: { loadMode: 'mlock', lazyMode: '' },
+    })
+    const deviceInfo = { ...legacy, loadingModes: { ...legacy.loadingModes, lazyMode: ['on', 'off', 'auto'] } }
+    const preview = previewLaunch({ ...base, deviceInfo, form: { ...base.form, extraArgs: '-lm mmap --lazy-mode on' } })
+    expect(preview.loadingOptions?.modes.lazyMode).toContain('on')
+    expect(preview.command).toContain('-lm mmap --lazy-mode on')
+    expect(preview.command).not.toContain('--load-mode mlock')
+    expect(previewLaunch({ ...base, deviceInfo, exists: () => false }).loadingOptions).toBeUndefined()
+  })
   test('preview checks final flags and cache types only when the build help is known', () => {
     const base = input(null)
     const extraArgs = '--defrag-thold 0.1 -ctv F8_E4M3 --spec-draft-type-k=f8_e4m3 -ctvd f8_e4m3 -ctk F16'

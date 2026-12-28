@@ -1,6 +1,6 @@
 import { describe, expect, test } from 'bun:test'
 import {
-  describeDevices, DeviceProbe, deviceMissing, devicesFromNvidia, parseCacheTypes, parseHelpFlags, parseListDevices, probeDevices, type DeviceList,
+  describeDevices, DeviceProbe, deviceMissing, devicesFromNvidia, parseCacheTypes, parseHelpFlags, parseListDevices, parseLoadingModes, probeDevices, type DeviceList,
 } from '../../server/core/devices'
 import type { RunCmd } from '../../server/core/system'
 import { B11146_HELP } from '../fixtures/llama-help'
@@ -48,6 +48,21 @@ test('unreadable flags and absent or invalid K lists stay unknown', () => {
   expect(parseCacheTypes('--cache-type-k TYPE\n   allowed values: f16, ???')).toBeNull()
 })
 
+test('loading modes come from the specific help entry and never assume newer values', () => {
+  const older = `-lm, --load-mode MODE   model loading mode
+                       - auto: default
+                       - mmap: memory-map weights
+                       - mmap+mlock: memory-map and lock
+--other MODE           another option
+                       - dio: DirectIO`
+  expect(parseLoadingModes(older)).toEqual({ loadMode: ['auto', 'mmap', 'mmap+mlock'], lazyMode: [] })
+  expect(parseLoadingModes(`${older}\n-lzm, --lazy-mode MODE
+                       - on: read on demand
+                       - auto: automatic
+                       - off: keep the tensors resident`)?.lazyMode).toEqual(['on', 'auto', 'off'])
+  expect(parseLoadingModes('unreadable output')).toBeNull()
+})
+
 test('help and splitModes share one run, cache readable output and retry failures', async () => {
   let runs = 0
   const probe = new DeviceProbe(async (_, args) => {
@@ -56,7 +71,7 @@ test('help and splitModes share one run, cache readable output and retry failure
     if (runs === 2) return 'unknown output'
     return B11146_HELP
   })
-  expect(await probe.help('a')).toEqual({ flags: null, cacheTypes: null, splitModes: null })
+  expect(await probe.help('a')).toEqual({ flags: null, cacheTypes: null, splitModes: null, loadingModes: null })
   expect(await probe.splitModes('a')).toBeNull()
   const [help, modes] = await Promise.all([probe.help('a'), probe.splitModes('a')])
   expect(help.flags?.has('--defrag-thold')).toBe(true)

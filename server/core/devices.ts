@@ -105,10 +105,34 @@ export function parseCacheTypes(help: string): string[] | null {
   return null
 }
 
+export function parseLoadingModes(help: string): { loadMode: string[], lazyMode: string[] } | null {
+  const lines = help.split(/\r?\n/)
+  const rows = helpOptionRows(lines)
+  function modesFor(flag: string): string[] {
+    const start = rows.findIndex(row => row.includes(flag))
+    if (start < 0) return []
+    const inline = /\{([^}]+)\}/.exec(lines[start]!)?.[1]
+    if (inline) return inline.split(',').map(mode => mode.trim())
+    const modes: string[] = []
+    const indent = /^[ \t]*/.exec(lines[start]!)![0].length
+    for (let i = start + 1; i < lines.length; i++) {
+      const line = lines[i]!
+      if (!line.trim() || /^[ \t]*/.exec(line)![0].length <= indent) break
+      const mode = /^\s+-\s+([\w+-]+):/.exec(line)?.[1]
+      if (mode) modes.push(mode)
+    }
+    return modes
+  }
+  const loadMode = modesFor('--load-mode')
+  const lazyMode = modesFor('--lazy-mode')
+  return loadMode.length || lazyMode.length || rows.flat().length >= 20 ? { loadMode, lazyMode } : null
+}
+
 interface BuildHelp {
   splitModes: string[] | null
   flags: Set<string> | null
   cacheTypes: string[] | null
+  loadingModes: ReturnType<typeof parseLoadingModes>
 }
 
 /** Per-executable cache of the probe (the device set only changes with hardware or driver, so a minute is plenty). */
@@ -141,8 +165,8 @@ export class DeviceProbe {
     const busy = this.helpRuns.get(exe)
     if (busy) return busy
     const p = this.run(exe, ['--help'], 15_000).catch(() => '').then((output) => {
-      const v = { splitModes: parseSplitModes(output), flags: parseHelpFlags(output), cacheTypes: parseCacheTypes(output) }
-      if (v.splitModes || v.flags || v.cacheTypes) this.helpCache.set(exe, v)
+      const v = { splitModes: parseSplitModes(output), flags: parseHelpFlags(output), cacheTypes: parseCacheTypes(output), loadingModes: parseLoadingModes(output) }
+      if (v.splitModes || v.flags || v.cacheTypes || v.loadingModes) this.helpCache.set(exe, v)
       return v
     }).finally(() => this.helpRuns.delete(exe))
     this.helpRuns.set(exe, p)

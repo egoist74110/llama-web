@@ -83,6 +83,7 @@ export interface Settings {
     keepVersions: number
     /** Daily checks always run; this preference enables automatic installation. */
     autoUpdate: boolean
+    releaseChannel: 'stable' | 'prerelease'
     acceleration: Acceleration
   }
   scheduler: {
@@ -181,7 +182,7 @@ export type NoRoomPolicy = 'unload' | 'error'
 export const NO_ROOM_POLICIES: readonly NoRoomPolicy[] = ['unload', 'error']
 export const MAX_LOADED_LIMIT = 99
 
-export const SETTINGS_VERSION = 14
+export const SETTINGS_VERSION = 15
 export const MODELS_VERSION = 1
 
 /**
@@ -277,7 +278,7 @@ export function defaultSettings(platform?: PlatformInfo): Settings {
     modelDirs: [],
     mirror: { custom: '' },
     network: { proxy: { mode: 'system', url: '' }, downloadSource: 'ask', mirror: '' },
-    llamacpp: { cudaRuntime: '', current: '', currentCpu: '', currentVulkan: '', keepVersions: 2, autoUpdate: false, acceleration: 'auto' },
+    llamacpp: { cudaRuntime: '', current: '', currentCpu: '', currentVulkan: '', keepVersions: 2, autoUpdate: false, releaseChannel: 'stable', acceleration: 'auto' },
     scheduler: { maxLoaded: 1, multiLoad: false, onNoRoom: 'unload', loadTimeoutSec: 600, drainTimeoutSec: 300, heartbeatSec: 15, portRange: [7100, 7199] },
     defaults: windowsCuda ? { ...DEFAULT_LAUNCH_DEFAULTS } : {
       ...DEFAULT_LAUNCH_DEFAULTS, cacheTypeK: null, cacheTypeV: null, flashAttn: null,
@@ -386,6 +387,11 @@ export const SETTINGS_MIGRATIONS: Record<number, (old: any) => any> = {
     old.webSearch = { enabled: true, order: 'free-only', guide: '', guideRequired: true, ...(isObj(old.webSearch) ? old.webSearch : {}) }
     return old
   },
+  14: (old) => {
+    if (!isObj(old.llamacpp)) old.llamacpp = {}
+    old.llamacpp.releaseChannel ??= 'stable'
+    return old
+  },
 }
 
 /** The online limit that is in force: 1 unless `multiLoad` is on, never more than there are ports for the processes. */
@@ -442,6 +448,7 @@ export function normalizeSettings(doc: Settings): Settings {
   out.public.wizard = cleanWizard(out.public.wizard)
   if (!['auto', 'cuda', 'cpu', 'metal', 'vulkan'].includes(out.llamacpp.acceleration)) throw new Error('Invalid llamacpp.acceleration')
   if (typeof out.llamacpp.autoUpdate !== 'boolean') throw new Error('Invalid llamacpp.autoUpdate')
+  if (out.llamacpp.releaseChannel !== 'stable' && out.llamacpp.releaseChannel !== 'prerelease') throw new Error('Invalid llamacpp.releaseChannel')
   out.network.proxy = { ...def.network.proxy, ...(isObj(doc.network?.proxy) ? doc.network.proxy : {}) }
   if (!['system', 'manual', 'off'].includes(out.network.proxy.mode)) throw new Error('Invalid network.proxy.mode')
   if (typeof out.network.proxy.url !== 'string') throw new Error('Invalid network.proxy.url')
